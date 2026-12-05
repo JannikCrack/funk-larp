@@ -49,6 +49,17 @@
 //!   recording thread's core busy for 76 to 84% of its running time, kernel
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
+//! - `hybrid`: for hybrid CPUs whose fastest core class has fewer hardware
+//!   threads than the console's 14 processors (such as Intel Core Ultra 7
+//!   265KF with 8 P-cores and 12 Skymont E-cores, no SMT). Hard-pinning a
+//!   14+ thread title onto 8 logical processors starves recording/job threads;
+//!   instead, title and frame threads run unbound across all process cores
+//!   with soft P-core ideal-processor hints on the layer's frame threads, while
+//!   non-frame background workers (DirectStorage, COM reaper, pipeline blob
+//!   writes, stall/watchdog helpers, XMA audio) are pinned to the E-cores so
+//!   they never preempt or thrash L2 caches on the P-cores. Default `fast`
+//!   automatically promotes to `hybrid` on such topologies; `fast-strict`
+//!   forces hard pinning.
 //! - `free`: nothing is bound and no mask is passed on.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
@@ -230,11 +241,81 @@ fn better() -> Option<u64> {
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast,
+    FastStrict,
+    Hybrid,
     Title,
     Free,
+}
+
+/// Resolved placement strategy for this host's CPU topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Nothing is bound or hinted (`LARP_CORES=free`, `title`, or uniform CPU).
+    Free,
+    /// Bind title threads and layer frame threads to `fast` (e.g. X3D CCD or
+    /// CPUs with >= 14 logical processors in their fastest class).
+    BindFast { fast: usize },
+    /// Hybrid topology with fewer fastest-class threads than the console's 14
+    /// processors: title and frame threads stay unbound across `allowed` (with
+    /// soft P-core ideal-processor hints on layer frame threads), while
+    /// background workers are bound to `e_cores`.
+    Hybrid {
+        p_cores: usize,
+        e_cores: usize,
+        allowed: usize,
+    },
+}
+
+/// Pure topology planner, separated for unit testing.
+fn select_plan(mode: Mode, better: Option<u64>, allowed: usize) -> Plan {
+    if matches!(mode, Mode::Free | Mode::Title) {
+        return Plan::Free;
+    }
+    let Some(better) = better else {
+        return Plan::Free;
+    };
+    let allowed_u64 = allowed as u64;
+    let p_mask = better & allowed_u64;
+    if p_mask == 0 || p_mask == allowed_u64 {
+        return Plan::Free;
+    }
+    let e_mask = allowed_u64 & !p_mask;
+    let p_cores = p_mask as usize;
+    let e_cores = e_mask as usize;
+    match mode {
+        Mode::FastStrict => Plan::BindFast { fast: p_cores },
+        Mode::Hybrid => Plan::Hybrid { p_cores, e_cores, allowed },
+        Mode::Fast => {
+            if (p_mask.count_ones() as usize) < CONSOLE_PROCESSORS && e_mask != 0 {
+                Plan::Hybrid { p_cores, e_cores, allowed }
+            } else {
+                Plan::BindFast { fast: p_cores }
+            }
+        }
+        Mode::Title | Mode::Free => Plan::Free,
+    }
+}
+
+/// Returns the 0-based bit index of the `n`-th (mod popcount) set bit in `mask`.
+fn nth_set_bit(mask: usize, n: u64) -> Option<u32> {
+    let count = u64::from(mask.count_ones());
+    if count == 0 {
+        return None;
+    }
+    let mut target = (n % count) as u32;
+    let mut m = mask as u64;
+    while m != 0 {
+        let bit = m.trailing_zeros();
+        if target == 0 {
+            return Some(bit);
+        }
+        target -= 1;
+        m &= m - 1;
+    }
+    None
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -244,9 +325,13 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("hybrid") => Mode::Hybrid,
+            Ok("fast-strict") => Mode::FastStrict,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!(
+                    "thread placement: LARP_CORES={other} is none of fast, hybrid, fast-strict, title and free; fast is used"
+                );
                 Mode::Fast
             }
         };
@@ -257,77 +342,127 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and topology plan, and registers placement callbacks for the
+/// layer's frame and background threads. Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+    match plan() {
+        Plan::Free => {}
+        Plan::BindFast { .. } => {
+            larp_gpu::on_frame_thread(frame_thread);
+            #[cfg(feature = "diagnostics")]
+            larp_gpu::on_report(report);
+        }
+        Plan::Hybrid { .. } => {
+            larp_gpu::on_frame_thread(frame_thread);
+            larp_gpu::on_background_thread(background_thread);
+            #[cfg(feature = "diagnostics")]
+            larp_gpu::on_report(report);
+        }
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+/// Resolved placement plan for this run.
+fn plan() -> Plan {
+    static PLAN: OnceLock<Plan> = OnceLock::new();
+    *PLAN.get_or_init(choose_plan)
 }
 
-fn chosen() -> Option<usize> {
+fn choose_plan() -> Plan {
+    let m = mode();
+    if matches!(m, Mode::Free | Mode::Title) {
+        return Plan::Free;
+    }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return Plan::Free;
     }
-    let Some(better) = better() else {
+    let better = better();
+    if better.is_none() {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
-    };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
-        return None;
+        return Plan::Free;
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    let resolved = select_plan(m, better, allowed);
+    match resolved {
+        Plan::Free => {
+            tracing::info!(
+                processors = listed(allowed as u64),
+                "thread placement: the host's cores are all alike to the process; nothing is bound"
+            );
+        }
+        Plan::BindFast { fast } => {
+            tracing::info!(
+                bound = listed(fast as u64),
+                free = listed(allowed as u64),
+                "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+                 as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+                 libraries' threads) runs on all of the process's processors"
+            );
+        }
+        Plan::Hybrid { p_cores, e_cores, allowed } => {
+            tracing::info!(
+                p_cores = listed(p_cores as u64),
+                p_count = p_cores.count_ones(),
+                e_cores = listed(e_cores as u64),
+                e_count = e_cores.count_ones(),
+                all = listed(allowed as u64),
+                "thread placement: hybrid mode active ({} faster-class processors < {CONSOLE_PROCESSORS} console \
+                 processors): title and frame threads stay unbound across all processors (frame threads hinted to \
+                 P-cores), while background workers (DirectStorage, COM reaper, blob writer, stall/watchdog, XMA) \
+                 are bound to E-cores",
+                p_cores.count_ones()
+            );
+        }
+    }
+    resolved
 }
 
-/// Whose a bound thread is.
+/// Whose a placed thread is.
 #[derive(Clone, Copy)]
 enum Side {
-    Title,
-    Layer,
+    Title = 0,
+    Layer = 1,
+    Background = 2,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
+/// Threads placed so far: title, layer frame, background (E-core); and calls
 /// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Round-robin counter for assigning soft P-core ideal processor hints in hybrid mode.
+static IDEAL_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Binds `thread` to `mask`.
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+            );
+        }
+        return;
+    }
+    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Sets a soft P-core ideal processor hint on `thread` without restricting its
+/// affinity mask (used for latency-sensitive layer frame threads in hybrid mode).
+fn hint_ideal(thread: *mut c_void, p_cores: usize, side: Side) {
+    let slot = IDEAL_NEXT.fetch_add(1, Relaxed);
+    let Some(cpu) = nth_set_bit(p_cores, slot) else {
+        return;
+    };
+    let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    if set_ideal(thread, cpu) == u32::MAX {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                cpu,
+                "thread placement: SetThreadIdealProcessor refused"
             );
         }
         return;
@@ -339,43 +474,69 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
-/// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// Places the calling thread, one that runs title code, according to the active
+/// plan. Called first by such a thread.
 pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+    if let Plan::BindFast { fast } = plan() {
+        bind_mask(current_thread(), fast, Side::Title);
+    }
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    match plan() {
+        Plan::BindFast { fast } => bind_mask(current_thread(), fast, Side::Layer),
+        Plan::Hybrid { p_cores, .. } => hint_ideal(current_thread(), p_cores, Side::Layer),
+        Plan::Free => {}
+    }
 }
 
-/// The report's line, when threads were bound since the last one.
+/// Places a non-frame background worker thread (DirectStorage, COM reaper,
+/// blob writer, stall/watchdog, XMA decoder) onto E-cores in hybrid mode so
+/// background I/O and cleanup never preempt P-cores.
+pub fn background_thread() {
+    if let Plan::Hybrid { e_cores, .. } = plan() {
+        bind_mask(current_thread(), e_cores, Side::Background);
+    }
+}
+
+/// Number of efficiency-core logical processors reserved for background workers
+/// when hybrid mode is active (`None` otherwise).
+pub fn background_core_count() -> Option<usize> {
+    match plan() {
+        Plan::Hybrid { e_cores, .. } => Some(e_cores.count_ones() as usize),
+        Plan::BindFast { .. } | Plan::Free => None,
+    }
+}
+
+/// The report's line, when threads were placed since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+        "thread placement: placed so far: {} title threads, {} layer frame threads, {} background E-core threads; \
+         {} calls refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// A title image's new thread, bound where the title's threads run (in
+/// [`Plan::BindFast`]) before it runs: created suspended, bound, then let go
+/// unless the title asked for it suspended. In [`Plan::Hybrid`] and
+/// [`Plan::Free`], title threads inherit the process's full mask directly.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -385,36 +546,36 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    let Plan::BindFast { fast } = plan() else {
         return create(attributes, stack, start, parameter, flags, id);
-    }
+    };
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    bind_mask(thread, fast, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: in [`Plan::BindFast`] and [`Plan::Hybrid`]
+/// not passed on (returning the active mask the thread may run on); in other
+/// modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
+    match plan() {
+        Plan::BindFast { fast: effective } | Plan::Hybrid { allowed: effective, .. } => {
             SAID.call_once(|| {
                 tracing::debug!(
                     asked = listed(mask as u64),
                     "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
                 )
             });
-            bound
+            effective
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        Plan::Free => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
 }
 
@@ -546,7 +707,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::*;
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
@@ -555,6 +716,42 @@ mod tests {
         assert_eq!(
             largest_cache_mask(&[(32, second), (32, first)], first | second),
             first
+        );
+    }
+
+    #[test]
+    fn hybrid_auto_selected_on_arrow_lake_265kf() {
+        // Core Ultra 7 265KF: 8 P-cores (0-1, 6-9, 18-19) + 12 E-cores (2-5, 10-17).
+        let p_mask: u64 = 0b1100_0000_0011_1100_0011;
+        let allowed: usize = 0xF_FFFF;
+        assert_eq!(p_mask.count_ones(), 8);
+        assert_eq!(
+            select_plan(Mode::Fast, Some(p_mask), allowed),
+            Plan::Hybrid {
+                p_cores: p_mask as usize,
+                e_cores: allowed & !(p_mask as usize),
+                allowed,
+            }
+        );
+        assert_eq!(
+            select_plan(Mode::FastStrict, Some(p_mask), allowed),
+            Plan::BindFast { fast: p_mask as usize }
+        );
+        assert_eq!(select_plan(Mode::Free, Some(p_mask), allowed), Plan::Free);
+    }
+
+    #[test]
+    fn bind_fast_preserved_on_16_thread_x3d_ccd() {
+        // Dual-CCD X3D (16 logical threads on 3D V-Cache CCD, 32 total).
+        let p_mask: u64 = 0xFFFF;
+        let allowed: usize = 0xFFFF_FFFF;
+        assert_eq!(
+            select_plan(Mode::Fast, Some(p_mask), allowed),
+            Plan::BindFast { fast: 0xFFFF }
+        );
+        assert_eq!(
+            select_plan(Mode::Hybrid, Some(p_mask), allowed),
+            Plan::Hybrid { p_cores: 0xFFFF, e_cores: 0xFFFF_0000, allowed }
         );
     }
 
@@ -624,5 +821,21 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn uniform_cpu_uses_free() {
+        assert_eq!(select_plan(Mode::Fast, Some(0xFFFF), 0xFFFF), Plan::Free);
+        assert_eq!(select_plan(Mode::Hybrid, Some(0xFFFF), 0xFFFF), Plan::Free);
+    }
+
+    #[test]
+    fn nth_set_bit_cycles_p_cores() {
+        let p_mask: usize = 0b1100_0000_0011_1100_0011;
+        let expected = [0, 1, 6, 7, 8, 9, 18, 19, 0, 1];
+        for (i, &cpu) in expected.iter().enumerate() {
+            assert_eq!(nth_set_bit(p_mask, i as u64), Some(cpu));
+        }
+        assert_eq!(nth_set_bit(0, 0), None);
     }
 }
