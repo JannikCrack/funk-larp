@@ -22,7 +22,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -37,11 +38,18 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Rest state of our HUD-less copies: readable by both compute shaders
+/// (NGX DLSS-G, Streamline DLSS-G, FSR) and pixel shaders without extra barriers.
+pub(crate) const HUDLESS_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
+
+/// Number of textures in the HUD-less copy ring (sized for deep MFG / Streamline queues).
+const RING_SIZE: usize = 8;
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on (`crate::dlssfg` or `crate::slfg`), and the capture
+/// has not been switched off with `LARP_FG_HUDLESS=0`.
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
@@ -55,7 +63,9 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0
+            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -82,7 +92,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; RING_SIZE],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -175,9 +185,21 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    // ours transitions from HUDLESS_REST to COPY_DEST and back; same size,
+    // one level, formats of one family.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            HUDLESS_REST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.list.CopyResource(&copy, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            HUDLESS_REST,
+        )]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
@@ -238,10 +260,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+        let textures = (0..RING_SIZE)
+            .map(|_| crate::dlssfg::texture(&ours, HUDLESS_REST))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures: [ID3D12Resource; RING_SIZE] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
@@ -252,8 +274,8 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         let at = t.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
+    for i in 0..RING_SIZE {
+        let pick = (id as usize + i) % RING_SIZE;
         if !busy(&textures[pick]) {
             return Some(textures[pick].clone());
         }

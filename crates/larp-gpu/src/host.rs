@@ -14155,6 +14155,15 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Under Streamline, consume the HUD-less copy for this frame so
+        // `hudless::before_target_draw` tracks presented targets and Streamline
+        // can exclude UI elements from interpolation when size matches backbuffer.
+        let streamline_hudless = if streamline {
+            let h = crate::hudless::presented(&shown.texture);
+            if over.is_empty() && whole { h } else { None }
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -14264,7 +14273,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], streamline_hudless);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
