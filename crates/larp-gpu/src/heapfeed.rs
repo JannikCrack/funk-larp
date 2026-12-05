@@ -461,19 +461,40 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
-/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Calls `f(a, b)` for each subrange of `[from, to)` outside `skip` (sorted
+/// and disjoint), stopping early if `f` returns `false`. Uses O(log N) binary
+/// search and performs zero heap allocations.
+fn visit_outside(from: usize, to: usize, skip: &[(usize, usize)], mut f: impl FnMut(usize, usize) -> bool) {
+    if from >= to {
+        return;
+    }
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
-        if a > at {
-            out.push((at, a));
+    let first = skip.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in &skip[first..] {
+        if a >= to {
+            break;
+        }
+        if a > at && !f(at, a) {
+            return;
         }
         at = at.max(b);
+        if at >= to {
+            return;
+        }
     }
     if at < to {
-        out.push((at, to));
+        let _ = f(at, to);
     }
+}
+
+/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    visit_outside(from, to, skip, |a, b| {
+        out.push((a, b));
+        true
+    });
     out
 }
 
@@ -521,23 +542,43 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            // Fast path: most announcements do not touch `cards_own`, avoiding
+            // both scanning and any heap allocation while holding `FEED`.
+            let skip_idx = feed.cards_own.partition_point(|&(_, b)| b <= from);
+            if feed.cards_own.get(skip_idx).is_none_or(|&(a, _)| a >= to) {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, (to - from) as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own[skip_idx..]);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -1673,5 +1714,21 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outside_binary_search_matches_expected_splits() {
+        let skip = [(10, 20), (30, 40), (60, 80)];
+        assert_eq!(outside(0, 10, &skip), vec![(0, 10)]);
+        assert_eq!(outside(20, 30, &skip), vec![(20, 30)]);
+        assert_eq!(outside(80, 100, &skip), vec![(80, 100)]);
+        assert_eq!(outside(12, 18, &skip), Vec::<(usize, usize)>::new());
+        assert_eq!(outside(5, 35, &skip), vec![(5, 10), (20, 30)]);
+        assert_eq!(outside(0, 100, &skip), vec![(0, 10), (20, 30), (40, 60), (80, 100)]);
     }
 }
