@@ -152,13 +152,17 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        // In resident mode an existing blob must still become a live D3D12
-        // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`
-        // or `hot-pipelines.txt`) are also kept resident unless opted out or
-        // Windows commit headroom is low.
+        // Keep pipelines resident besides compute/already-asked when:
+        // 1. Resident mode or previously drawn (`drawn-pipelines.txt`) with commit headroom.
+        // 2. Gameplay hot-set pipelines (`hot-pipelines.txt`).
+        // 3. Dynamic pipelines the title creates during gameplay after startup
+        //    has settled (`late` — Claude's S2 fix).
         let compute = self.computes();
-        let hot = !compute && is_hot(&self.key);
+        let late = !HOLD.load(Ordering::Relaxed)
+            && LISTED_QUEUED.load(Ordering::Relaxed)
+            && !AT_PHASES.load(Ordering::Relaxed)
+            && WAITING.load(Ordering::Relaxed) < 256;
+        let hot = !compute && (is_hot(&self.key) || late);
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
@@ -232,11 +236,43 @@ impl Pending {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
 
+    /// Makes a previously `warmed` (blob-on-disk) pipeline on a low-priority
+    /// background pre-warm worker and keeps it in `self.made`, waking any
+    /// draw that raced in to wait for it. Does not touch `WAITING`.
+    fn make_bg(&self) -> Option<u64> {
+        if self.made.get().is_some() {
+            return None;
+        }
+        if let Some(why) = left_out(&self.shaders) {
+            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            let _ = self.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return None;
+        }
+        let made = match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+        };
+        let count = made.is_some().then(|| KEPT_BG.fetch_add(1, Ordering::Relaxed) + 1);
+        let _ = self.made.set(made);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+        count
+    }
+
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether it uses a mesh or amplification stage (world materials/geometry,
+    /// which account for ~92% of gameplay `PipelineMake` stall time).
+    fn has_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| matches!(s.stage, "mesh" | "amplification"))
+    }
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -475,13 +511,216 @@ impl SystemCommit {
 }
 
 /// Graphics pipelines kept for draws (including those retained at warmup), hot-set
-/// graphics/mesh pipelines pre-warmed and kept at startup, compute
-/// pipelines (all kept), and the graphics pipelines released as soon as
-/// made because nothing had asked ([`Pending::make`]).
+/// graphics/mesh pipelines pre-warmed and kept at startup, background E-core
+/// pre-warmed pipelines, compute pipelines (all kept), and the graphics pipelines
+/// released as soon as made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_HOT: AtomicU64 = AtomicU64::new(0);
+static KEPT_BG: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Mode for post-menu low-priority background pre-warming (`LARP_BG_PREWARM`).
+/// Defaults to `Mesh` on native Windows (where NVIDIA cached blobs average ~36 KB)
+/// and `Off` under Wine (where vkd3d-proton blobs average ~165 KB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgPrewarmMode {
+    Off,
+    Mesh,
+    All,
+}
+
+fn parse_bg_prewarm_mode(raw: Option<&str>, on_wine: bool) -> BgPrewarmMode {
+    let default = if on_wine { BgPrewarmMode::Off } else { BgPrewarmMode::Mesh };
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "none" => BgPrewarmMode::Off,
+        "1" | "on" | "mesh" | "default" => BgPrewarmMode::Mesh,
+        "all" | "full" => BgPrewarmMode::All,
+        other => {
+            tracing::warn!(value = other, "LARP_BG_PREWARM: expected off/mesh/all, using default");
+            default
+        }
+    }
+}
+
+fn bg_prewarm_mode() -> BgPrewarmMode {
+    static MODE: OnceLock<BgPrewarmMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_bg_prewarm_mode(
+            std::env::var("LARP_BG_PREWARM").ok().as_deref(),
+            crate::host::on_wine(),
+        )
+    })
+}
+
+fn parse_bg_prewarm_threads(raw: Option<&str>) -> usize {
+    const DEFAULT: usize = 2;
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT;
+    };
+    match raw.parse::<usize>() {
+        Ok(0) => 0,
+        Ok(n) => n.clamp(1, 8),
+        Err(_) => DEFAULT,
+    }
+}
+
+fn bg_prewarm_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        parse_bg_prewarm_threads(std::env::var("LARP_BG_PREWARM_THREADS").ok().as_deref())
+    })
+}
+
+/// Candidate pipelines queued for post-menu background pre-warming (priority order:
+/// quad-mask variants first, then mesh/amplification pipelines, then graphics if `All`).
+static BG_QUEUE: OnceLock<Vec<Arc<Pending>>> = OnceLock::new();
+static BG_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static BG_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Claims `p` exclusively for a background pre-warm worker if and only if
+/// it finished startup warming (blob verified on disk), is not made yet,
+/// and no draw or foreground worker has queued or claimed it.
+fn claim_bg(p: &Pending) -> bool {
+    if p.made.get().is_some() || !p.warmed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    true
+}
+
+/// Checks VRAM headroom and process private resident RAM (throttled to every 250 ms)
+/// so background pre-warming never causes VRAM pressure, shared-RAM spill, or high commit.
+fn bg_memory_ok() -> Result<(), &'static str> {
+    const MIN_VRAM_FREE_BYTES: u64 = 1536 << 20; // Keep >= 1.5 GiB free local VRAM headroom
+    const MAX_SHARED_VRAM_BYTES: u64 = 2560 << 20; // Stop if shared system VRAM >= 2.5 GiB
+    const MAX_PRIVATE_BYTES: u64 = 18 << 30; // Stop if private resident RAM >= 18 GiB
+
+    static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
+    static LAST_REASON: AtomicU8 = AtomicU8::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_CHECK.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 250 {
+        return match LAST_REASON.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            1 => Err("local VRAM headroom < 1.5 GiB"),
+            2 => Err("shared VRAM >= 2.5 GiB"),
+            _ => Err("private resident RAM >= 18 GiB"),
+        };
+    }
+    LAST_CHECK.store(now, Ordering::Relaxed);
+    if let Some([budget, used, _, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
+        if budget > 0 && used.saturating_add(MIN_VRAM_FREE_BYTES) >= budget {
+            LAST_REASON.store(1, Ordering::Relaxed);
+            return Err("local VRAM headroom < 1.5 GiB");
+        }
+        if shared_used >= MAX_SHARED_VRAM_BYTES {
+            LAST_REASON.store(2, Ordering::Relaxed);
+            return Err("shared VRAM >= 2.5 GiB");
+        }
+    }
+    if crate::host::private_resident() >= MAX_PRIVATE_BYTES {
+        LAST_REASON.store(3, Ordering::Relaxed);
+        return Err("private resident RAM >= 18 GiB");
+    }
+    LAST_REASON.store(0, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Spawns low-priority E-core background pre-warm workers after startup menu hold ends.
+fn start_bg_prewarm() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let mode = bg_prewarm_mode();
+        let workers = bg_prewarm_threads();
+        if mode == BgPrewarmMode::Off || workers == 0 {
+            return;
+        }
+        let Some(queue) = BG_QUEUE.get() else {
+            return;
+        };
+        let total = queue.len();
+        if total == 0 {
+            return;
+        }
+        tracing::info!(
+            workers,
+            mode = ?mode,
+            candidates = total,
+            "pipelines: background pre-warm started on E-cores (lowest priority, VRAM-guarded)"
+        );
+        for i in 0..workers {
+            let mut builder = std::thread::Builder::new().name(format!("larp-prewarm-{i}"));
+            if let Some(stack) = worker_stack() {
+                builder = builder.stack_size(stack);
+            }
+            let _ = builder.spawn(move || {
+                crate::host::background_thread();
+                // Lowest normal priority so title threads, recording, dstorage, and audio always preempt.
+                // SAFETY: plain priority call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                let started = Instant::now();
+                loop {
+                    if BG_STOPPED.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Yield whenever a foreground title thread is actively waiting on or compiling a pipeline.
+                    if IN_WAIT.load(Ordering::Relaxed) > 0 || HERE_NOW.load(Ordering::Relaxed) > 0 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    if let Err(reason) = bg_memory_ok() {
+                        if !BG_STOPPED.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                loaded = KEPT_BG.load(Ordering::Relaxed),
+                                scanned = BG_CURSOR.load(Ordering::Relaxed).min(total),
+                                total,
+                                s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+                                reason,
+                                "pipelines: background pre-warm paused (memory headroom)"
+                            );
+                        }
+                        break;
+                    }
+                    let idx = BG_CURSOR.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        if idx == total {
+                            tracing::info!(
+                                loaded = KEPT_BG.load(Ordering::Relaxed),
+                                total,
+                                s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+                                "pipelines: background pre-warm finished"
+                            );
+                        }
+                        break;
+                    }
+                    let p = &queue[idx];
+                    if claim_bg(p)
+                        && let Some(loaded) = p.make_bg()
+                        && loaded.is_multiple_of(2500)
+                    {
+                        tracing::info!(
+                            loaded,
+                            total,
+                            s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+                            "pipelines: background pre-warm progress"
+                        );
+                    }
+                }
+            });
+        }
+    });
+}
 
 /// Non-compute pipeline keys drawn in earlier runs (`super::created::hot`),
 /// pre-warmed and kept in parallel at startup so gameplay draws do not stall
@@ -1229,6 +1468,10 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
+        let bg_mode = bg_prewarm_mode();
+        let mut bg_quads = Vec::new();
+        let mut bg_mesh = Vec::new();
+        let mut bg_graphics = Vec::new();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1243,11 +1486,29 @@ fn listed() {
             let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
             queued += 1;
+            if bg_mode != BgPrewarmMode::Off && !p.computes() && !is_hot(p.key()) {
+                if p.has_mesh() {
+                    bg_mesh.push(p.clone());
+                } else if bg_mode == BgPrewarmMode::All {
+                    bg_graphics.push(p.clone());
+                }
+            }
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                let q = shared(Pending::quad_of(&p));
+                queue(&q);
                 variants += 1;
+                if bg_mode != BgPrewarmMode::Off && !is_hot(q.key()) {
+                    bg_quads.push(q);
+                }
             }
         });
+        if bg_mode != BgPrewarmMode::Off {
+            let mut candidates = Vec::with_capacity(bg_quads.len() + bg_mesh.len() + bg_graphics.len());
+            candidates.extend(bg_quads);
+            candidates.extend(bg_mesh);
+            candidates.extend(bg_graphics);
+            let _ = BG_QUEUE.set(candidates);
+        }
         tracing::info!(
             listed = queued + without_shader,
             queued,
@@ -1388,6 +1649,8 @@ fn progress() {
                     );
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
+                    } else {
+                        start_bg_prewarm();
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1833,6 +2096,7 @@ fn say_drained() {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_hot = KEPT_HOT.load(Ordering::Relaxed),
+            kept_bg = KEPT_BG.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2251,5 +2515,19 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn parse_bg_prewarm_settings() {
+        assert_eq!(parse_bg_prewarm_mode(None, false), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(None, true), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("off"), false), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("0"), false), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("mesh"), true), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(Some("all"), false), BgPrewarmMode::All);
+        assert_eq!(parse_bg_prewarm_threads(None), 2);
+        assert_eq!(parse_bg_prewarm_threads(Some("0")), 0);
+        assert_eq!(parse_bg_prewarm_threads(Some("4")), 4);
+        assert_eq!(parse_bg_prewarm_threads(Some("99")), 8);
     }
 }
