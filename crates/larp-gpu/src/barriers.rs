@@ -736,6 +736,32 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates identical global barriers within one `Barrier` call (all
+    /// entries in a single Enhanced `Barrier` call execute concurrently, so
+    /// exact duplicates and any entry paired with `FULL` are redundant).
+    /// Opt out with `LARP_DEDUP_BARRIERS=0`.
+    fn dedup_globals(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("LARP_DEDUP_BARRIERS").is_none_or(|v| v != "0"));
+        if !on || self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].contains(&g) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1024,6 +1050,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1629,25 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_globals_removes_exact_duplicates_and_collapses_full() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let mut r = Read::default();
+        r.kept = vec![a, b, a, b, a];
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![a, b]);
+
+        r.kept.push(FULL);
+        r.kept.push(a);
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![FULL]);
     }
 }

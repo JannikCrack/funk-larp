@@ -2377,8 +2377,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately` (power of two, indexed by Fibonacci hash).
+const HELD_LATELY: usize = 64;
+const _: () = assert!(HELD_LATELY == 64);
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -4262,7 +4263,7 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
@@ -6836,7 +6837,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -8548,7 +8549,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -8767,7 +8768,7 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -8790,7 +8791,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9022,7 +9023,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -10018,7 +10019,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects = FastSet::default();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10337,7 +10338,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         hand_back(&back);
         if let Some(card) = card {
@@ -11964,8 +11965,9 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // (A copy is its own line of memory at least: mix the bits above 6 with a 64-bit Fibonacci hash.)
+        let slot = (((copy as u64 >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & (HELD_LATELY - 1);
+        let lately = &self.held_lately[slot];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
