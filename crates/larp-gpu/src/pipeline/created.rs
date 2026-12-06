@@ -1038,4 +1038,54 @@ mod tests {
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
     }
+
+    /// Translates every stored pixel program with a 16-bit interpolation
+    /// (`v_interp_p2_f16`), and writes `container-hash dxil-hash|error` per
+    /// line to `LARP_INTERP16_OUT`: run on two builds and diff to see which
+    /// translations a translator change moved. `op_sel[3]` (high-half) and
+    /// omod/clamp users are marked, the ones the 16-bit interpolation fix is for.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn translate_16_bit_interpolations() {
+        use larp_shader::gfx10::{self, Fields};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut lines = Vec::new();
+        let (mut seen, mut interp16, mut high, mut failed) = (0, 0, 0, 0);
+        visit_shaders(&bytes, |hash, container| {
+            seen += 1;
+            let Ok(c) = larp_shader::Container::parse(container) else { return };
+            let Some(dxil) = c.part(larp_shader::FourCC::DXIL) else { return };
+            let Ok(programs) = larp_shader::native_programs(dxil.data) else { return };
+            let mut uses = false;
+            let mut marked = false;
+            for p in programs.iter().filter(|p| p.stage == larp_shader::HwStage::Ps) {
+                let Ok(insns) = gfx10::decode(&p.code) else { continue };
+                for i in insns.iter().filter(|i| i.name() == Some("v_interp_p2_f16")) {
+                    uses = true;
+                    if let Fields::Valu(v) = i.fields(p.wave64) {
+                        marked |= v.opsel >> 3 & 1 != 0 || v.omod != 0 || v.clamp;
+                    }
+                }
+            }
+            if !uses {
+                return;
+            }
+            interp16 += 1;
+            high += usize::from(marked);
+            let out = match larp_shader::emit::translate(container) {
+                Ok(h) => blake3::hash(&h.dxil).to_hex().to_string(),
+                Err(e) => {
+                    failed += 1;
+                    format!("error: {e}")
+                }
+            };
+            lines.push(format!("{} {} {out}", hash.to_hex(), if marked { "high" } else { "low" }));
+        });
+        lines.sort();
+        if let Some(out) = std::env::var_os("LARP_INTERP16_OUT") {
+            std::fs::write(out, lines.join("\n")).unwrap();
+        }
+        println!("containers={seen} interp16={interp16} high_or_modified={high} failed={failed}");
+    }
 }
