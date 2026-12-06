@@ -756,10 +756,62 @@ impl Physical {
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     Mutex::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE,
         ..Default::default()
     })
 });
+
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+/// Bounds in the title's page calls (on by default; `LARP_XMEM_BOUNDS=0`
+/// disables). Once page numbers would no longer fit the title's 21 bits
+/// (after 128 GiB cumulative allocations in one session), freed page numbers
+/// are recycled instead of wrapping/truncating inside the title.
+fn xmem_bounds() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("LARP_XMEM_BOUNDS").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Lowest start from [`FIRST_PAGE`] where `len` (a multiple of [`FRAMES`])
+/// numbers below [`PAGE_LIMIT`] are outside sorted `used`.
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
+impl Physical {
+    fn take_pages(&mut self, n: usize) -> Option<usize> {
+        if !xmem_bounds() {
+            let first = self.next_page;
+            self.next_page += n * FRAMES;
+            return Some(first);
+        }
+        let len = n.checked_mul(FRAMES)?;
+        if let Some(end) = self.next_page.checked_add(len).filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("xmem: page numbers reached 21-bit limit, recycling freed pages");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -826,8 +878,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
-    let first = physical.next_page;
-    physical.next_page += n * FRAMES;
+    let Some(first) = physical.take_pages(n) else {
+        tracing::warn!(n, "XMemAllocatePhysicalPages: no free 21-bit page-number run left");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let number = first + index * FRAMES;
         physical.pages.insert(number, Page { section: section.clone(), place: None });
@@ -863,6 +919,15 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let bytes = if xmem_bounds() {
+        let Some(bytes) = n.checked_mul(PAGE).filter(|&b| base.checked_add(b).is_some()) else {
+            tracing::warn!(n, base = format_args!("{base:#x}"), "XMemMapPhysicalPages: out-of-range mapping refused");
+            return std::ptr::null_mut();
+        };
+        bytes
+    } else {
+        n * PAGE
+    };
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -898,10 +963,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, bytes);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, bytes);
     if pages.is_null() {
         return address;
     }

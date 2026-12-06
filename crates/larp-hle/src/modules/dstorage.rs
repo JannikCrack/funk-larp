@@ -158,7 +158,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files: Files::new(file), id },
+    );
     put(out, file)
 }
 
@@ -241,9 +244,10 @@ fn staging_override() -> Option<u64> {
     })
 }
 
-/// The title asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails; keep at least [`STAGING`]
+/// (256 MiB) on desktop unless explicitly overridden so parallel workers do not starve.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(STAGING));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -282,8 +286,69 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+/// Whether each worker opens its own file handle via `ReOpenFile` to avoid
+/// Windows's synchronous per-handle kernel I/O serialization (`LARP_DSTORAGE_IO=one` opts out).
+fn per_worker_handles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DSTORAGE_IO")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("one"));
+        tracing::info!(per_worker_handles = on, "dstorage: file handle mode (LARP_DSTORAGE_IO)");
+        on
+    })
+}
+
+fn this_worker_slot() -> usize {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    }
+    SLOT.with(|n| *n)
+}
+
+fn reopen_read(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+    // SAFETY: a live file handle owned by `Files`.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile fell back to shared handle");
+        return None;
+    }
+    // SAFETY: newly created handle owned solely by this `File`.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+struct Files {
+    first: std::fs::File,
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+}
+
+impl Files {
+    fn new(first: std::fs::File) -> Self {
+        let count = if per_worker_handles() { worker_count() } else { 0 };
+        Self {
+            first,
+            others: (0..count).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let handle = match self.others.len() {
+            0 => &self.first,
+            n => self.others[this_worker_slot() % n]
+                .get_or_init(|| reopen_read(&self.first))
+                .as_ref()
+                .unwrap_or(&self.first),
+        };
+        handle.seek_read(out, offset)
+    }
+}
+
 struct File {
-    file: std::fs::File,
+    files: Files,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -359,8 +424,9 @@ struct Scheduler {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
-/// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
+/// Desktop staging floor (256 MiB, vs console's 32 MiB) so parallel workers
+/// stay fed during open-world traversal.
+const STAGING: u64 = 256 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -478,6 +544,22 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let parallelism = crate::modules::placement::background_core_count()
+            .map(|n| n.clamp(4, 16))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        std::env::var("LARP_DSTORAGE_WORKERS")
+            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(default_workers)
+    })
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -503,16 +585,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = crate::modules::placement::background_core_count()
-            .map(|n| n.clamp(4, 16))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        let workers = worker_count();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1092,15 +1165,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
+        if options & MEMORY_SOURCE == 0 {
+            return with_source_scratch(size, |data| {
+                read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(data);
+                        Ok(size)
+                    })
+                })
+                .map(|()| Served::Plain)
+                .map_err(|hr| fail(hr, "copying"))
+            });
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                read_into(request, out)?;
                 Ok(size)
             })
         })
@@ -1130,15 +1210,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    with_unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1164,6 +1245,68 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .state
         .id
         .as_ref()
+}
+
+/// Cap on per-worker reusable scratch buffers (8 MiB); larger outlier reads
+/// free their backing storage right after use instead of pinning memory.
+const SCRATCH_CAP: usize = 8 << 20;
+
+fn with_tls_scratch<R>(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    cell.with_borrow_mut(|buf| {
+        buf.resize(len, 0);
+        let result = f(&mut buf[..len]);
+        if buf.capacity() > SCRATCH_CAP {
+            *buf = Vec::new();
+        }
+        result
+    })
+}
+
+fn with_source_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    thread_local! {
+        static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    with_tls_scratch(&SOURCE_SCRATCH, len, f)
+}
+
+fn with_intermediate_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    thread_local! {
+        static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    with_tls_scratch(&INTERMEDIATE_SCRATCH, len, f)
+}
+
+/// Runs `f` with the request's compressed source (borrowed from memory or read
+/// into a per-worker TLS scratch buffer, inflated first when zlib+BCPack).
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let run_with_raw = |source: &[u8]| -> Result<R, HRESULT> {
+        if bc != 0 && request.options & ZLIB != 0 {
+            let mid = request.intermediate_size as usize;
+            return with_intermediate_scratch(mid, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                f(&packed[..n])
+            });
+        }
+        f(source)
+    };
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return run_with_raw(bytes);
+    }
+    with_source_scratch(size, |buf| {
+        read_into(request, buf).map_err(|hr| fail(request, hr, "reading the source"))?;
+        run_with_raw(buf)
+    })
 }
 
 /// A compressed request's source as the last stage takes it: read, and
@@ -1293,15 +1436,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
-        .file;
+        .files;
     let mut done = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match files.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1408,11 +1551,12 @@ mod queue_tests {
             tag: 0, name: std::ptr::null(),
         };
         let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(0), 8 << 20);
         assert_eq!(size(MEMORY_SOURCE), 0);
         assert_eq!(size(ZLIB), 8 << 20);
-        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(ZLIB | 2), 32 << 20);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+        assert!(STAGING >= 256 << 20);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {

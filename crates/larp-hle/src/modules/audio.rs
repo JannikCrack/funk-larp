@@ -184,6 +184,55 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     Ok((ptr, apu))
 }
 
+/// Defers releasing host memory of `ApuFree` blocks while the XMA decoder holds
+/// slices into the APU heap (`LARP_AUDIO_FREE_LATE=0` disables), preventing UAF
+/// under rapid voice churn.
+fn free_late() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_AUDIO_FREE_LATE").is_some_and(|v| v == "0"))
+}
+
+static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FREED: Mutex<Vec<(usize, Layout, bool)>> = Mutex::new(Vec::new());
+
+struct Holding(bool);
+
+impl Holding {
+    fn new() -> Self {
+        let on = free_late();
+        if on {
+            HOLDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self(on)
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let pending = if HOLDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let mut freed = lock(&FREED);
+            if HOLDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::mem::take(&mut *freed)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        for (addr, layout, locked) in pending {
+            let ptr = addr as *mut u8;
+            if locked {
+                unlock_audio_pages(ptr, layout.size());
+            }
+            // SAFETY: allocated by `heap_alloc` with `layout`, and no decoder holds slices now.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+}
+
 fn heap_free(ptr: *mut u8) {
     let mut heap = lock(&HEAP);
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
@@ -192,11 +241,25 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
+    if !free_late() {
+        if block.locked {
+            unlock_audio_pages(ptr, block.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        unsafe { std::alloc::dealloc(ptr, block.layout) };
+        return;
     }
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    let mut freed = lock(&FREED);
+    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        drop(freed);
+        if block.locked {
+            unlock_audio_pages(ptr, block.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        unsafe { std::alloc::dealloc(ptr, block.layout) };
+    } else {
+        freed.push((ptr as usize, block.layout, block.locked));
+    }
 }
 
 
@@ -602,6 +665,7 @@ fn carry_mark(bytes: &[u8], channels: usize) -> Option<u64> {
 /// Keeps what `decoder` carries for the context's overlap buffer: whether
 /// it was kept (there is a buffer, in the heap, with room for the marker).
 fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
+    let _holding = Holding::new();
     let address = context.get(8);
     let channels = decoder.channels();
     if address == 0 {
@@ -632,6 +696,7 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
 /// names, if a context of the same channels kept one there; the marker is
 /// cleared and the carry dropped, so a buffer is gone on from once.
 fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let _holding = Holding::new();
     let address = context.get(8);
     if address == 0 {
         return None;
@@ -985,6 +1050,7 @@ impl Xma {
 /// Decode and publish at most one output block. The mixer can advance its
 /// read position throughout decoding; shared words are read from a snapshot.
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+    let _holding = Holding::new();
     let mut decoding = DecoderContext::new(context, ring);
     let size = decoding.field(0, 22, 5);
     if size == 0 || decoding.field(1, 31, 1) == 0 {
@@ -1161,6 +1227,7 @@ fn dump_input(index: u32, context: ContextWords) {
     if n >= 32 {
         return;
     }
+    let _holding = Holding::new();
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
     let input = heap_bytes(

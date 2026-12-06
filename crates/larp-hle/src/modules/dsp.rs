@@ -177,6 +177,8 @@ struct ConvolutionState {
     ring_re: Vec<f32>,
     ring_im: Vec<f32>,
     ring_head: usize,
+    quiet: usize,
+    ir_silent: bool,
     fft_re: Box<[f32; FFT_SIZE]>,
     fft_im: Box<[f32; FFT_SIZE]>,
 }
@@ -201,13 +203,29 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
+        // Trailing all-zero IR partitions contribute nothing; trimming them skips wasted MACs.
+        while num_partitions > 1
+            && ir_slice[(num_partitions - 1) * FFT_SIZE..num_partitions * FFT_SIZE]
+                .iter()
+                .all(|&v| v == 0.0)
+        {
+            num_partitions -= 1;
+        }
         let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
         let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
+        let mut ir_silent = true;
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             for b in 0..HALF_BINS {
-                ir_re.push(part[2 * b]);
-                ir_im.push(part[2 * b + 1]);
+                let re = part[2 * b];
+                let im = part[2 * b + 1];
+                let re = if re.is_finite() { re } else { 0.0 };
+                let im = if im.is_finite() { im } else { 0.0 };
+                if re != 0.0 || im != 0.0 {
+                    ir_silent = false;
+                }
+                ir_re.push(re);
+                ir_im.push(im);
             }
         }
         Some(Self {
@@ -217,22 +235,42 @@ impl ConvolutionState {
             ring_re: vec![0.0; num_partitions * HALF_BINS],
             ring_im: vec![0.0; num_partitions * HALF_BINS],
             ring_head: 0,
+            quiet: usize::MAX,
+            ir_silent,
             fft_re: Box::new([0.0; FFT_SIZE]),
             fft_im: Box::new([0.0; FFT_SIZE]),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-        self.fft_re[BLOCK_SIZE..].fill(0.0);
-        self.fft_im.fill(0.0);
-
-        fft(&mut self.fft_re, &mut self.fft_im, false);
-
+        if self.ir_silent {
+            output.fill(0.0);
+            return;
+        }
+        let silent = input[..BLOCK_SIZE].iter().all(|&v| v == 0.0 || !v.is_finite());
+        self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         let head = self.ring_head;
         let head_offset = head * HALF_BINS;
-        self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_re[..HALF_BINS]);
-        self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_im[..HALF_BINS]);
+        if silent {
+            self.ring_re[head_offset..head_offset + HALF_BINS].fill(0.0);
+            self.ring_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+            if self.quiet >= self.num_partitions {
+                self.ring_head = if head + 1 == self.num_partitions { 0 } else { head + 1 };
+                output.fill(0.0);
+                return;
+            }
+        } else {
+            for (dst, &v) in self.fft_re[..BLOCK_SIZE].iter_mut().zip(&input[..BLOCK_SIZE]) {
+                *dst = if v.is_finite() { v } else { 0.0 };
+            }
+            self.fft_re[BLOCK_SIZE..].fill(0.0);
+            self.fft_im.fill(0.0);
+
+            fft(&mut self.fft_re, &mut self.fft_im, false);
+
+            self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_re[..HALF_BINS]);
+            self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_im[..HALF_BINS]);
+        }
 
         let split = head_offset + HALF_BINS;
         let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);

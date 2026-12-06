@@ -142,6 +142,19 @@ pub struct Connection {
     state: Mutex<State>,
 }
 
+/// Maximum deactivated Opus decoders pooled per channel count (1 or 2).
+const SPARE_DECODERS: usize = 32;
+
+/// Whether deactivated Opus decoders and PCM scratch buffers are reused across
+/// stream activations (`LARP_APU_KEEP=0` disables).
+fn keep_decoders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("LARP_APU_KEEP")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 struct State {
     streams: Vec<Option<Stream>>,
     /// Results not yet dequeued, per stream.
@@ -151,6 +164,9 @@ struct State {
     dequeued: u32,
     /// Reusable Opus decode scratch buffer shared across commands on this connection.
     pcm_scratch: Vec<f32>,
+    keep: bool,
+    /// Pooled deactivated Opus decoders by channel count (`0` = mono, `1` = stereo).
+    spare: [Vec<OpusDecoder>; 2],
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -225,6 +241,12 @@ pub extern "system" fn XApuConnect(
             commands: 0,
             dequeued: 0,
             pcm_scratch: Vec::new(),
+            keep: keep_decoders(),
+            spare: if keep_decoders() {
+                [Vec::with_capacity(SPARE_DECODERS), Vec::with_capacity(SPARE_DECODERS)]
+            } else {
+                [Vec::new(), Vec::new()]
+            },
         }),
     });
     // SAFETY: checked non-null.
@@ -284,8 +306,14 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let state_ref = &mut *state;
-    let slot = &mut state_ref.streams[stream];
+    let State {
+        streams,
+        pcm_scratch,
+        keep,
+        spare,
+        ..
+    } = &mut *state;
+    let slot = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -295,7 +323,7 @@ pub extern "system" fn XApuEnqueueCommand(
             result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else {
-                match Stream::new(connection.process, channels, start_pitch) {
+                match Stream::new_with_pool(connection.process, channels, start_pitch, spare) {
                     Some(s) => {
                         *slot = Some(s);
                         S_OK
@@ -308,7 +336,17 @@ pub extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
-            *slot = None;
+            if let Some(s) = slot.take()
+                && *keep
+                && let Some(d) = s.decoder
+            {
+                let idx = d.channels().saturating_sub(1);
+                if let Some(pool) = spare.get_mut(idx)
+                    && pool.len() < SPARE_DECODERS
+                {
+                    pool.push(d);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, None);
         }
@@ -323,9 +361,9 @@ pub extern "system" fn XApuEnqueueCommand(
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                    process(d, connection.options, &command, pcm_scratch, &mut result);
                 }
-                Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
+                Some(s) => s.convert(connection, &command, pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
             }
             #[cfg(feature = "diagnostics")]
@@ -391,14 +429,24 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(process: u32, channels: u32, start_pitch: f32) -> Option<Stream> {
+    fn new_with_pool(
+        process: u32,
+        channels: u32,
+        start_pitch: f32,
+        spare: &mut [Vec<OpusDecoder>; 2],
+    ) -> Option<Stream> {
         if !(1..=2).contains(&channels) {
             return None;
         }
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => {
+                let kept = spare[channels - 1]
+                    .pop()
+                    .and_then(|mut d| d.reset_state().is_ok().then_some(d));
+                Some(kept.map_or_else(|| OpusDecoder::new(48_000, channels), Ok).ok()?)
+            }
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { decoder, converter })
