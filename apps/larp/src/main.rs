@@ -23,6 +23,10 @@ mod subrender;
 mod translate;
 mod ziplogs;
 
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: larp_core::allocator::LarpAlloc = larp_core::allocator::LarpAlloc;
+
 use std::path::PathBuf;
 
 use anyhow::Result;

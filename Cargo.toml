@@ -41,6 +41,8 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Lock-free per-thread allocator for Rust host allocations (MIT; LARP_HEAP=system opts out).
+mimalloc = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -66,14 +68,17 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `larp-gpu`, and full LTO + 1 CGU maximizes cross-crate inlining.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
 
 # The profiling build: release code generation plus the `tracy` feature
 # (`cargo build --profile tracy -p larp --features tracy`), in its own

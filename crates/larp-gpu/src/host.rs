@@ -13664,6 +13664,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            larp_core::allocator::collect();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
