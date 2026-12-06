@@ -608,8 +608,10 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+pub(crate) use make::WindowWaits;
+
 /// Title-thread pipeline waits since the last perf-line read (`make::take_window_waits`).
-pub(crate) fn take_window_waits() -> [u64; 4] {
+pub(crate) fn take_window_waits() -> WindowWaits {
     make::take_window_waits()
 }
 

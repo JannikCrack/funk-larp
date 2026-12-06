@@ -11303,8 +11303,17 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (diagnostics builds or `LARP_TRACK_PIPELINES=1`).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static TRACK: OnceLock<bool> = OnceLock::new();
+            if !*TRACK.get_or_init(|| {
+                std::env::var_os("LARP_TRACK_PIPELINES").is_some_and(|v| v == "1")
+            }) {
+                return;
+            }
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -13615,12 +13624,27 @@ impl Meter {
                     }
                 })
                 .unwrap_or_default();
-            let [made_here, made_here_us, waits, wait_us] = crate::pipeline::take_window_waits();
-            let pwait = if made_here > 0 || waits > 0 {
+            let pw = crate::pipeline::take_window_waits();
+            let pwait = if pw.made_here > 0 || pw.waits > 0 || pw.revived > 0 {
+                let revived_part = if pw.revived > 0 {
+                    format!(", revived={}", pw.revived)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "; pipeline waits: {waits} ({:.0} ms, {made_here} made_here in {:.0} ms)",
-                    wait_us as f64 / 1e3,
-                    made_here_us as f64 / 1e3,
+                    "; pipeline waits: {} ({:.0} ms, max {:.0} ms {}, {} made_here in {:.0} ms [gfx={} mesh={} quad={} comp={}, blob={} new={}]{revived_part})",
+                    pw.waits,
+                    pw.wait_us as f64 / 1e3,
+                    pw.longest_us as f64 / 1e3,
+                    crate::pipeline::WindowWaits::kind_name(pw.longest_kind),
+                    pw.made_here,
+                    pw.made_here_us as f64 / 1e3,
+                    pw.by_kind[0],
+                    pw.by_kind[1],
+                    pw.by_kind[2],
+                    pw.by_kind[3],
+                    pw.from_blob,
+                    pw.compiled,
                 )
             } else {
                 String::new()

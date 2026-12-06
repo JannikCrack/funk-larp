@@ -52,6 +52,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Re-queued by [`created`] after startup hold ended (revive-on-recreate)
+    /// so a worker reloads its blob before the first draw arrives.
+    revived: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -83,6 +86,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            revived: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -102,6 +106,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            revived: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -122,6 +127,16 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        struct ReviveGuard(bool);
+        impl Drop for ReviveGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    REVIVE_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let revived = self.revived.swap(false, Ordering::Relaxed);
+        let _revive_guard = ReviveGuard(revived);
         if self.made.get().is_some() {
             return;
         }
@@ -162,7 +177,7 @@ impl Pending {
             && LISTED_QUEUED.load(Ordering::Relaxed)
             && !AT_PHASES.load(Ordering::Relaxed)
             && WAITING.load(Ordering::Relaxed) < 256;
-        let hot = !compute && (is_hot(&self.key) || late);
+        let hot = !compute && (is_hot(&self.key) || late || revived);
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
@@ -240,6 +255,9 @@ impl Pending {
     /// background pre-warm worker and keeps it in `self.made`, waking any
     /// draw that raced in to wait for it. Does not touch `WAITING`.
     fn make_bg(&self) -> Option<u64> {
+        if self.revived.swap(false, Ordering::Relaxed) {
+            REVIVE_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
         if self.made.get().is_some() {
             return None;
         }
@@ -272,6 +290,19 @@ impl Pending {
     /// which account for ~92% of gameplay `PipelineMake` stall time).
     fn has_mesh(&self) -> bool {
         self.shaders.iter().any(|s| matches!(s.stage, "mesh" | "amplification"))
+    }
+
+    /// Telemetry kind index: 0 = graphics (VS+PS/VS), 1 = mesh, 2 = quad variant, 3 = compute.
+    fn kind_index(&self) -> usize {
+        if self.computes() {
+            3
+        } else if self.base.is_some() {
+            2
+        } else if self.has_mesh() {
+            1
+        } else {
+            0
+        }
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -663,11 +694,19 @@ fn start_bg_prewarm() {
             }
             let _ = builder.spawn(move || {
                 crate::host::background_thread();
+                register_bg_worker_thread();
                 // Lowest normal priority so title threads, recording, dstorage, and audio always preempt.
+                // Boosted transiently to NORMAL by `set_bg_workers_boost(true)` if a foreground draw
+                // enters a wait (preventing NVIDIA driver PSO-lock priority inversion).
                 // SAFETY: plain priority call on our own thread.
                 unsafe {
-                    use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    use windows_sys::Win32::System::Threading::*;
+                    let prio = if FG_WAITERS.load(Ordering::Acquire) > 0 {
+                        THREAD_PRIORITY_NORMAL
+                    } else {
+                        THREAD_PRIORITY_LOWEST
+                    };
+                    SetThreadPriority(GetCurrentThread(), prio);
                 }
                 let started = Instant::now();
                 loop {
@@ -675,7 +714,10 @@ fn start_bg_prewarm() {
                         break;
                     }
                     // Yield whenever a foreground title thread is actively waiting on or compiling a pipeline.
-                    if IN_WAIT.load(Ordering::Relaxed) > 0 || HERE_NOW.load(Ordering::Relaxed) > 0 {
+                    if FG_WAITERS.load(Ordering::Acquire) > 0
+                        || IN_WAIT.load(Ordering::Relaxed) > 0
+                        || HERE_NOW.load(Ordering::Relaxed) > 0
+                    {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
@@ -744,15 +786,123 @@ fn is_hot(key: &str) -> bool {
     hot_keys().contains(key)
 }
 
-/// Title-thread pipeline waits since the last perf-line read:
-/// `[0]` pipelines made on title threads (`make_here`),
-/// `[1]` microseconds spent in `make_here`,
-/// `[2]` total title-thread waits (`wait_for` / budgeted waits),
-/// `[3]` total microseconds spent waiting on title threads.
-static WINDOW_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Active foreground draw/dispatch pipeline waits. When > 0 (and menu hold is over),
+/// regular workers stop popping low-priority `queued` items and active `larp-prewarm-*`
+/// workers are transiently boosted to `THREAD_PRIORITY_NORMAL` so any worker holding
+/// NVIDIA's internal `CreatePipelineState` process-heap lock releases it immediately.
+static FG_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static BG_THREAD_HANDLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-pub(crate) fn take_window_waits() -> [u64; 4] {
-    [0, 1, 2, 3].map(|i| WINDOW_WAITS[i].swap(0, Ordering::Relaxed))
+/// In-flight count and total count of warmed pipelines revived when the title re-creates them.
+const MAX_REVIVE_IN_FLIGHT: usize = 64;
+static REVIVE_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_REVIVED: AtomicU64 = AtomicU64::new(0);
+
+fn register_bg_worker_thread() {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut dup = std::ptr::null_mut();
+    // SAFETY: duplicates the calling thread's pseudo-handle into a real handle for priority boosting.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(proc, GetCurrentThread(), proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 && !dup.is_null() {
+        BG_THREAD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dup as usize);
+    }
+}
+
+fn set_bg_workers_boost(boost: bool) {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+    let prio = if boost { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_LOWEST };
+    let handles = BG_THREAD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    for &h in handles.iter() {
+        // SAFETY: duplicated thread handle owned for the life of the background pre-warm thread.
+        unsafe { SetThreadPriority(h as _, prio) };
+    }
+}
+
+struct FgWaitGuard;
+
+impl FgWaitGuard {
+    fn enter() -> Self {
+        if FG_WAITERS.fetch_add(1, Ordering::AcqRel) == 0 {
+            set_bg_workers_boost(true);
+        }
+        Self
+    }
+}
+
+impl Drop for FgWaitGuard {
+    fn drop(&mut self) {
+        if FG_WAITERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            set_bg_workers_boost(false);
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
+/// Split per-window pipeline wait telemetry reported on the 5 s release perf line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowWaits {
+    pub(crate) made_here: u64,
+    pub(crate) made_here_us: u64,
+    pub(crate) waits: u64,
+    pub(crate) wait_us: u64,
+    /// Waits by pipeline kind: `[gfx, mesh, quad, compute]`.
+    pub(crate) by_kind: [u64; 4],
+    pub(crate) longest_us: u64,
+    pub(crate) longest_kind: usize,
+    pub(crate) from_blob: u64,
+    pub(crate) compiled: u64,
+    pub(crate) revived: u64,
+}
+
+impl WindowWaits {
+    pub(crate) fn kind_name(idx: usize) -> &'static str {
+        ["gfx", "mesh", "quad", "comp"][idx.min(3)]
+    }
+}
+
+/// Title-thread pipeline waits since the last perf-line read:
+/// `[0]` made_here count, `[1]` made_here_us, `[2]` total waits, `[3]` total wait_us,
+/// `[4..8]` waits by kind (`gfx`, `mesh`, `quad`, `comp`), `[8]` from_blob, `[9]` compiled.
+static WINDOW_WAITS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static WINDOW_LONGEST: Mutex<(u64, usize)> = Mutex::new((0, 0));
+
+fn record_window_wait(kind: usize, us: u64) {
+    WINDOW_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    WINDOW_WAITS[3].fetch_add(us, Ordering::Relaxed);
+    WINDOW_WAITS[4 + kind.min(3)].fetch_add(1, Ordering::Relaxed);
+    let mut longest = WINDOW_LONGEST.lock().unwrap_or_else(|e| e.into_inner());
+    if us > longest.0 {
+        *longest = (us, kind.min(3));
+    }
+}
+
+pub(crate) fn take_window_waits() -> WindowWaits {
+    let raw = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| WINDOW_WAITS[i].swap(0, Ordering::Relaxed));
+    let (longest_us, longest_kind) = {
+        let mut l = WINDOW_LONGEST.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *l;
+        *l = (0, 0);
+        prev
+    };
+    WindowWaits {
+        made_here: raw[0],
+        made_here_us: raw[1],
+        waits: raw[2],
+        wait_us: raw[3],
+        by_kind: [raw[4], raw[5], raw[6], raw[7]],
+        longest_us,
+        longest_kind,
+        from_blob: raw[8],
+        compiled: raw[9],
+        revived: WINDOW_REVIVED.swap(0, Ordering::Relaxed),
+    }
 }
 
 /// Signalled whenever a worker has made a pipeline.
@@ -1004,6 +1154,7 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
+    let _fg = FgWaitGuard::enter();
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1047,10 +1198,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    WINDOW_WAITS[2].fetch_add(1, Ordering::Relaxed);
-    WINDOW_WAITS[3].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    record_window_wait(p.kind_index(), waited.as_micros() as u64);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1293,9 +1442,18 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     let began = Instant::now();
+    let loaded_before = super::blobs::LOADED.load(Ordering::Relaxed);
+    let made_before = super::blobs::MADE.load(Ordering::Relaxed);
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    let loaded_delta = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before);
+    let made_delta = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before);
+    if loaded_delta > 0 {
+        WINDOW_WAITS[8].fetch_add(1, Ordering::Relaxed);
+    } else if made_delta > 0 {
+        WINDOW_WAITS[9].fetch_add(1, Ordering::Relaxed);
+    }
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     WINDOW_WAITS[0].fetch_add(1, Ordering::Relaxed);
     WINDOW_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1327,6 +1485,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
+    let _fg = FgWaitGuard::enter();
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -1445,6 +1604,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    // Revive-on-recreate: after startup menu hold ends, if the title re-creates
+    // a pipeline that was previously warmed and released, queue a capped async
+    // blob reload so workers finish it before the first draw arrives.
+    if !HOLD.load(Ordering::Relaxed)
+        && LISTED_QUEUED.load(Ordering::Relaxed)
+        && !AT_PHASES.load(Ordering::Relaxed)
+        && !p.computes()
+        && p.made.get().is_none()
+        && REVIVE_IN_FLIGHT.load(Ordering::Relaxed) < MAX_REVIVE_IN_FLIGHT
+        && bg_memory_ok().is_ok()
+        && p.warmed.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    {
+        REVIVE_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        p.revived.store(true, Ordering::Relaxed);
+        WINDOW_REVIVED.fetch_add(1, Ordering::Relaxed);
+    }
     queue(&p);
     p
 }
@@ -1719,6 +1894,7 @@ fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
+    kind: usize,
     f: impl FnOnce(Duration),
 ) {
     let left = {
@@ -1733,6 +1909,7 @@ fn run_with_frame_budget(
     if left.is_zero() {
         return;
     }
+    let _fg = FgWaitGuard::enter();
     let started = Instant::now();
     f(left);
     let whole = started.elapsed();
@@ -1746,8 +1923,7 @@ fn run_with_frame_budget(
         }
     }
     let elapsed_us = started.elapsed().as_micros() as u64;
-    WINDOW_WAITS[2].fetch_add(1, Ordering::Relaxed);
-    WINDOW_WAITS[3].fetch_add(elapsed_us, Ordering::Relaxed);
+    record_window_wait(kind, elapsed_us);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
@@ -1757,7 +1933,7 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, p.kind_index(), |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -1773,7 +1949,7 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
+    run_with_frame_budget(&SPENT, budget, frame, p.kind_index(), |left| {
         until_made(p, left);
     });
 }
@@ -1828,14 +2004,20 @@ impl Queue {
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
+        // If a foreground draw is actively waiting during gameplay, do not start
+        // low-priority background `queued` compiles that could contend on NVIDIA's
+        // driver PSO process-heap lock until foreground waits clear.
         let p = requested
             .or_else(|| {
+                if !HOLD.load(Ordering::Relaxed) && FG_WAITERS.load(Ordering::Acquire) > 0 {
+                    return None;
+                }
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                    .or_else(|| {
+                        std::iter::from_fn(|| self.queued.pop_front())
+                            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                    })
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)

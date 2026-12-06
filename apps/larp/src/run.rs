@@ -272,6 +272,8 @@ pub fn run(
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     // Screen-effect binary patches (opt-in, byte-verified against 1.0.2.1).
     apply_screen_effect_patches(&image);
+    // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).
+    apply_zen2_patches(&image);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -845,4 +847,47 @@ fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
             Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch lens flare"),
         }
     }
+}
+
+/// Statically patches Zen 2 `clzero` loops and `monitorx`/`mwaitx` spin-waits
+/// on CPUs lacking them natively (e.g. Intel Arrow Lake 265KF) before any
+/// title thread starts, eliminating `#UD` kernel exception storms.
+fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
+    if std::env::var("LARP_PATCH_ZEN2")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        tracing::info!("zen2_patch: disabled via LARP_PATCH_ZEN2=0");
+        return;
+    }
+    // SAFETY: image is mapped and readable; no title thread has started yet.
+    let r = unsafe { larp_loader::zen2_patch::apply(image.base(), image.info().size_of_image as usize) };
+    tracing::info!(
+        host_has_clzero = r.host_has_clzero,
+        host_has_mwaitx = r.host_has_mwaitx,
+        clzero_patched = r.clzero_patched,
+        wait_patched = r.wait_patched,
+        mismatched = r.mismatched,
+        "zen2_patch: load-time Zen 2 ISA patch pass complete"
+    );
+    // Report any fallback #UD emulation counts on the 5 s release perf line.
+    fn report_console_insn() {
+        static PREV: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+        let now = larp_loader::console_insn_stats();
+        let mut last = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let d_emul = now[0].saturating_sub(last[0]);
+        let d_q = now[1].saturating_sub(last[1]);
+        if d_emul > 0 {
+            tracing::info!(
+                delta_ud = d_emul,
+                total_ud = now[0],
+                delta_vquery = d_q,
+                total_vquery = now[1],
+                zeroed_mib = now[2] >> 20,
+                "console_insn: #UD traps in window"
+            );
+            *last = now;
+        }
+    }
+    larp_hle::modules::d3d12x::on_every_report(report_console_insn);
 }

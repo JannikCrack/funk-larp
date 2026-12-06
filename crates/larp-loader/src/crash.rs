@@ -104,9 +104,11 @@ pub fn report_crashes() {
         EXCEPTION_CONTINUE_SEARCH
     }
     // SAFETY: registers handlers that only read the exception they are
-    // given; the title's own filter, once it sets one, takes the place of
-    // ours and calls `report_unhandled` first.
+    // given; the `#UD`-only fast handler runs FIRST so fallback console-only
+    // instruction traps never walk the 5 access-violation VEH handlers, while
+    // the crash reporter stays LAST so expected AV guards run before it.
     unsafe {
+        AddVectoredExceptionHandler(1, Some(ud_handler));
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
@@ -344,6 +346,25 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         xmm[dst].Low = xmm[dst].Low & !(mask << at_bit) | value;
     }
     Some(len)
+}
+
+/// First-chance `#UD`-only VEH fast path: intercepts console-only Zen 2
+/// instructions before the 5 access-violation VEH handlers run.
+unsafe extern "system" fn ud_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } != EXCEPTION_ILLEGAL_INSTRUCTION {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: the faulting thread's context, for the exception being dispatched.
+    let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
+    if r != 0 {
+        return r;
+    }
+    // SAFETY: as above.
+    if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {

@@ -5,8 +5,9 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1289,6 +1290,23 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        static CACHE: OnceLock<std::sync::Mutex<HashMap<(usize, [u8; 32]), ID3D12RootSignature>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = (
+            windows::core::Interface::as_raw(device) as usize,
+            *blake3::hash(bytes).as_bytes(),
+        );
+        if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok((existing.clone(), bytes.to_vec()));
+        }
+        let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let canonical = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert(created)
+            .clone();
+        Ok((canonical, bytes.to_vec()))
     }
 }
