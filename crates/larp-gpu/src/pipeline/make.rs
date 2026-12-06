@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -154,9 +154,11 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
-        // are also kept resident unless opted out or Windows commit headroom is low.
+        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`
+        // or `hot-pipelines.txt`) are also kept resident unless opted out or
+        // Windows commit headroom is low.
         let compute = self.computes();
+        let hot = !compute && is_hot(&self.key);
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
@@ -165,7 +167,7 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || hot;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -178,7 +180,13 @@ impl Pending {
             made = host();
         }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+            let kept = if compute {
+                &KEPT_COMPUTE
+            } else if hot && self.asked.load(Ordering::Relaxed) == u64::MAX {
+                &KEPT_HOT
+            } else {
+                &KEPT_FOR_DRAWS
+            };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
@@ -466,12 +474,47 @@ impl SystemCommit {
     }
 }
 
-/// Graphics pipelines kept for draws, including those retained at warmup, compute
+/// Graphics pipelines kept for draws (including those retained at warmup), hot-set
+/// graphics/mesh pipelines pre-warmed and kept at startup, compute
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static KEPT_HOT: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Non-compute pipeline keys drawn in earlier runs (`super::created::hot`),
+/// pre-warmed and kept in parallel at startup so gameplay draws do not stall
+/// on serial blob loads. Loaded once on first check (~200 KB file, <2 ms).
+fn hot_keys() -> &'static HashSet<String> {
+    static HOT: OnceLock<HashSet<String>> = OnceLock::new();
+    HOT.get_or_init(|| {
+        let keys = super::created::hot();
+        if !keys.is_empty() {
+            tracing::info!(
+                count = keys.len(),
+                limit = super::created::hot_limit(),
+                "pipelines: loaded gameplay hot set for startup pre-warm"
+            );
+        }
+        keys
+    })
+}
+
+fn is_hot(key: &str) -> bool {
+    hot_keys().contains(key)
+}
+
+/// Title-thread pipeline waits since the last perf-line read:
+/// `[0]` pipelines made on title threads (`make_here`),
+/// `[1]` microseconds spent in `make_here`,
+/// `[2]` total title-thread waits (`wait_for` / budgeted waits),
+/// `[3]` total microseconds spent waiting on title threads.
+static WINDOW_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn take_window_waits() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| WINDOW_WAITS[i].swap(0, Ordering::Relaxed))
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -501,6 +544,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            if !is_hot(&p.key) {
+                super::created::note_hot(&p.key);
+            }
         }
     }
     if p.made.get().is_none() {
@@ -762,7 +808,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    WINDOW_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    WINDOW_WAITS[3].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1004,10 +1053,13 @@ fn claim(p: &Pending) -> bool {
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
+    let began = Instant::now();
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    WINDOW_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    WINDOW_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     finished();
 }
 
@@ -1331,6 +1383,7 @@ fn progress() {
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        hot_prewarmed = KEPT_HOT.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
@@ -1429,6 +1482,9 @@ fn run_with_frame_budget(
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    WINDOW_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    WINDOW_WAITS[3].fetch_add(elapsed_us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
@@ -1776,6 +1832,7 @@ fn say_drained() {
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_hot = KEPT_HOT.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),

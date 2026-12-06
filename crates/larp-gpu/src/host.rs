@@ -13580,10 +13580,36 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let vram = host()
+                .and_then(|h| h.video_memory())
+                .map(|[budget, used, _, shared_used]| {
+                    const GIB: f64 = (1u64 << 30) as f64;
+                    if shared_used >= (256u64 << 20) {
+                        format!(
+                            "; vram {:.1}/{:.1} GB (shared {:.1} GB)",
+                            used as f64 / GIB,
+                            budget as f64 / GIB,
+                            shared_used as f64 / GIB,
+                        )
+                    } else {
+                        format!("; vram {:.1}/{:.1} GB", used as f64 / GIB, budget as f64 / GIB)
+                    }
+                })
+                .unwrap_or_default();
+            let [made_here, made_here_us, waits, wait_us] = crate::pipeline::take_window_waits();
+            let pwait = if made_here > 0 || waits > 0 {
+                format!(
+                    "; pipeline waits: {waits} ({:.0} ms, {made_here} made_here in {:.0} ms)",
+                    wait_us as f64 / 1e3,
+                    made_here_us as f64 / 1e3,
+                )
+            } else {
+                String::new()
+            };
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}{vram}{pwait}",
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );

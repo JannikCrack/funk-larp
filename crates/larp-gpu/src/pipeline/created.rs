@@ -43,7 +43,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -62,6 +62,44 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The keys of non-compute pipelines a draw actually asked for, a line each.
+/// Pre-warmed and kept at startup on the next run so gameplay draws do not
+/// stall serially creating cached blobs on title threads.
+const HOT_FILE: &str = "hot-pipelines.txt";
+/// Default cap on saved gameplay hot-set keys (overridden via `LARP_HOT_PIPELINES`; `0` disables).
+const DEFAULT_HOT_LIMIT: usize = 8_000;
+const MAX_HOT_LIMIT: usize = 32_000;
+
+fn parse_hot_limit(raw: Option<&str>) -> usize {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_HOT_LIMIT;
+    };
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+        return 0;
+    }
+    match raw.parse::<usize>() {
+        Ok(0) => 0,
+        Ok(n) => n.min(MAX_HOT_LIMIT),
+        Err(_) => {
+            tracing::warn!(value = raw, "LARP_HOT_PIPELINES: expected integer or 0/off, using default");
+            DEFAULT_HOT_LIMIT
+        }
+    }
+}
+
+/// Maximum number of gameplay hot-set pipelines to persist and pre-warm.
+pub(crate) fn hot_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_hot_limit(std::env::var("LARP_HOT_PIPELINES").ok().as_deref());
+        if limit == 0 {
+            tracing::info!("pipelines: gameplay hot-set pre-warm disabled (LARP_HOT_PIPELINES=0)");
+        } else if limit != DEFAULT_HOT_LIMIT {
+            tracing::info!(limit, "pipelines: gameplay hot-set cap overridden (LARP_HOT_PIPELINES)");
+        }
+        limit
+    })
+}
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -158,6 +196,8 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    hot: HashSet<String>,
+    fresh_hot: Vec<String>,
 }
 
 impl Noted {
@@ -212,6 +252,19 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// A draw asked for the non-compute pipeline with `key`: record it in the
+/// gameplay hot set so the next start pre-warms and keeps it in parallel.
+pub(crate) fn note_hot(key: &str) {
+    if hot_limit() == 0 || super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.hot.insert(key.to_owned()) {
+        noted.fresh_hot.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -223,13 +276,14 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_hot.is_empty()
         })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, the pipelines with a quad mask variant, and the
-/// graphics pipelines draws asked for.
+/// graphics pipelines draws asked for (plus gameplay hot set).
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
@@ -238,6 +292,7 @@ struct Disk {
     quads: HashSet<String>,
     drawn: HashSet<String>,
     drawn_whole: u64,
+    hot: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -262,6 +317,7 @@ impl Disk {
             // Index drawn keys on their first save, independently of the shader catalog.
             drawn: HashSet::new(),
             drawn_whole: 0,
+            hot: read_hot(dir, usize::MAX),
         })
     }
 
@@ -365,7 +421,17 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    save_to_with_hot_limit(dir, disk, noted, hot_limit(), append_shaders)
+}
+
+fn save_to_with_hot_limit(
+    dir: &Path,
+    disk: &mut Option<Disk>,
+    noted: &Mutex<Option<Noted>>,
+    hot_cap: usize,
+    append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+) -> Option<io::Result<(usize, usize)>> {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_hot) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -373,17 +439,24 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_hot),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+        && fresh_hot.is_empty()
+    {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_hot: Vec<String>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_hot.extend(new_hot);
         }
     };
     let disk = match disk {
@@ -391,7 +464,7 @@ fn save_to(
         slot => match Disk::read(dir) {
             Ok(index) => slot.insert(index),
             Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
+                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn, fresh_hot);
                 return Some(Err(error));
             }
         },
@@ -400,6 +473,19 @@ fn save_to(
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let mut new_drawn = fresh_drawn;
+    let room = hot_cap.saturating_sub(disk.hot.len());
+    let mut new_hot = Vec::new();
+    if room > 0 {
+        let mut seen = HashSet::new();
+        for key in fresh_hot {
+            if !disk.hot.contains(&key) && seen.insert(key.clone()) {
+                new_hot.push(key);
+                if new_hot.len() >= room {
+                    break;
+                }
+            }
+        }
+    }
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
@@ -407,7 +493,7 @@ fn save_to(
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
+                put_back(new_shaders, new, new_quads, new_drawn, new_hot);
                 return Some(Err(e));
             }
         }
@@ -416,7 +502,7 @@ fn save_to(
         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                put_back(Vec::new(), new, new_quads, new_drawn, new_hot);
                 return Some(Err(e));
             }
         }
@@ -430,17 +516,33 @@ fn save_to(
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                put_back(Vec::new(), Vec::new(), new_quads, new_drawn, new_hot);
                 return Some(Err(e));
             }
         }
     }
     if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
         if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
-            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, new_hot);
             return Some(Err(e));
         }
         disk.drawn.extend(new_drawn);
+    }
+    if !new_hot.is_empty() {
+        let written = OpenOptions::new().create(true).append(true).open(dir.join(HOT_FILE)).and_then(|mut file| {
+            file.write_all(new_hot.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+        });
+        match written {
+            Ok(()) => {
+                let added = new_hot.len();
+                disk.hot.extend(new_hot);
+                tracing::info!(added, total = disk.hot.len(), limit = hot_cap, "pipelines: saved gameplay hot set");
+            }
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), new_hot);
+                return Some(Err(e));
+            }
+        }
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -559,6 +661,31 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The keys of non-compute pipelines drawn in earlier runs, capped at
+/// [`hot_limit`] (most recent lines first if the file exceeds the cap).
+pub(crate) fn hot() -> HashSet<String> {
+    let limit = hot_limit();
+    if limit == 0 {
+        return HashSet::new();
+    }
+    super::blobs::dir().map_or_else(HashSet::new, |dir| read_hot(dir, limit))
+}
+
+fn read_hot(dir: &Path, limit: usize) -> HashSet<String> {
+    if limit == 0 {
+        return HashSet::new();
+    }
+    let listed = std::fs::read_to_string(dir.join(HOT_FILE)).unwrap_or_default();
+    let mut set = HashSet::new();
+    for line in listed.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
+        if set.len() >= limit {
+            break;
+        }
+        set.insert(line.to_owned());
+    }
+    set
 }
 
 /// One creation read back from the file.
@@ -836,6 +963,52 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hot_limit_handles_env_values() {
+        assert_eq!(parse_hot_limit(None), DEFAULT_HOT_LIMIT);
+        assert_eq!(parse_hot_limit(Some("")), DEFAULT_HOT_LIMIT);
+        assert_eq!(parse_hot_limit(Some("0")), 0);
+        assert_eq!(parse_hot_limit(Some("off")), 0);
+        assert_eq!(parse_hot_limit(Some("FALSE")), 0);
+        assert_eq!(parse_hot_limit(Some("4000")), 4_000);
+        assert_eq!(parse_hot_limit(Some("999999")), MAX_HOT_LIMIT);
+        assert_eq!(parse_hot_limit(Some("bogus")), DEFAULT_HOT_LIMIT);
+    }
+
+    #[test]
+    fn hot_list_saves_deduplicates_and_respects_limit() {
+        let dir = registration_tests::TestDir::new();
+        let noted = Mutex::new(Some(Noted::default()));
+        let mut disk = None;
+        {
+            let mut n = noted.lock().unwrap();
+            let n = n.as_mut().unwrap();
+            for key in ["k1", "k2", "k2", "k3", "k4"] {
+                if n.hot.insert(key.to_owned()) {
+                    n.fresh_hot.push(key.to_owned());
+                }
+            }
+        }
+        // Cap at 3 on save: only k1, k2, k3 are persisted.
+        save_to_with_hot_limit(&dir.0, &mut disk, &noted, 3, append_shaders).unwrap().unwrap();
+        assert_eq!(read_hot(&dir.0, 10), HashSet::from(["k1".into(), "k2".into(), "k3".into()]));
+
+        // Lowering read limit keeps the most recently appended keys first (k3, k2).
+        assert_eq!(read_hot(&dir.0, 2), HashSet::from(["k2".into(), "k3".into()]));
+        assert!(read_hot(&dir.0, 0).is_empty());
+
+        // Appending more under a higher cap deduplicates against disk and adds k4.
+        {
+            let mut n = noted.lock().unwrap();
+            let n = n.as_mut().unwrap();
+            for key in ["k1", "k4"] {
+                n.fresh_hot.push(key.to_owned());
+            }
+        }
+        save_to_with_hot_limit(&dir.0, &mut disk, &noted, 5, append_shaders).unwrap().unwrap();
+        assert_eq!(read_hot(&dir.0, 10), HashSet::from(["k1".into(), "k2".into(), "k3".into(), "k4".into()]));
     }
 
     #[test]
