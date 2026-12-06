@@ -868,6 +868,8 @@ fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
         clzero_patched = r.clzero_patched,
         wait_patched = r.wait_patched,
         mismatched = r.mismatched,
+        host_has_sse4a = r.host_has_sse4a,
+        insertq_patched = r.insertq_patched,
         "zen2_patch: load-time Zen 2 ISA patch pass complete"
     );
     // Report any fallback #UD emulation counts on the 5 s release perf line.

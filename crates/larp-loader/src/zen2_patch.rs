@@ -11,6 +11,10 @@
 //! Every patch site is byte-verified before any write. On CPUs with native
 //! hardware support (`CLZERO` / `MWAITX` via CPUID), the corresponding group
 //! is skipped automatically. Opt-out via `LARP_PATCH_ZEN2=0`.
+//!
+//! Also redirects the 19 SSE4a `insertq` sites (immediate forms) to native
+//! stubs on hosts without SSE4a; register-form `insertq`/`extrq` and any
+//! site not byte-verified stay with `console_insn`'s `#UD` emulation.
 
 /// What happened when patching a Zen 2 instruction group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +24,10 @@ pub struct Report {
     pub clzero_patched: usize,
     pub wait_patched: usize,
     pub mismatched: usize,
+    /// Host has AMD SSE4a (`insertq`/`extrq`) natively.
+    pub host_has_sse4a: bool,
+    /// `insertq` sites redirected to native stubs.
+    pub insertq_patched: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -215,7 +223,17 @@ fn build_clzero_stub(stub_va: usize, return_va: usize, kind: ClzeroKind) -> Opti
 pub unsafe fn apply(base: usize, size: usize) -> Report {
     let (host_has_clzero, host_has_mwaitx) = host_features();
     // SAFETY: forwarded from caller.
-    unsafe { apply_forced(base, size, !host_has_clzero, !host_has_mwaitx, host_has_clzero, host_has_mwaitx) }
+    let mut report =
+        unsafe { apply_forced(base, size, !host_has_clzero, !host_has_mwaitx, host_has_clzero, host_has_mwaitx) };
+    let host_has_sse4a = host_has_sse4a();
+    report.host_has_sse4a = host_has_sse4a;
+    if !host_has_sse4a {
+        // SAFETY: forwarded from caller.
+        let (patched, mismatched) = unsafe { apply_insertq(base, size) };
+        report.insertq_patched = patched;
+        report.mismatched += mismatched;
+    }
+    report
 }
 
 #[cfg(windows)]
@@ -237,6 +255,8 @@ unsafe fn apply_forced(
         clzero_patched: 0,
         wait_patched: 0,
         mismatched: 0,
+        host_has_sse4a: true,
+        insertq_patched: 0,
     };
 
     // SAFETY: the caller's mapped, readable image.
@@ -330,9 +350,286 @@ unsafe fn apply_forced(
     report
 }
 
+/// All 19 SSE4a `insertq xmm, xmm, len, idx` sites in `1.0.2.1` (found by a
+/// linear iced-x86 scan of `.text`; all immediate forms, 6 or 7 bytes, so a
+/// 5-byte `jmp rel32` fits in place). One run on the 265KF trapped these
+/// 2,000 to 8,000 times a second through `console_insn` (`#UD` + VEH each).
+const INSERTQ_SITES: &[(usize, &[u8])] = &[
+    (0x027_c8f2, &[0xf2, 0x44, 0x0f, 0x78, 0xcf, 0x08, 0x00]),
+    (0x027_e9f1, &[0xf2, 0x44, 0x0f, 0x78, 0xc7, 0x18, 0x00]),
+    (0x02e_7ff1, &[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10]),
+    (0x07f_1ac9, &[0xf2, 0x45, 0x0f, 0x78, 0xdc, 0x10, 0x10]),
+    (0x07f_1b29, &[0xf2, 0x0f, 0x78, 0xe3, 0x10, 0x10]),
+    (0x07f_1b38, &[0xf2, 0x0f, 0x78, 0xeb, 0x10, 0x10]),
+    (0x07f_1b44, &[0xf2, 0x0f, 0x78, 0xf3, 0x10, 0x10]),
+    (0x0f7_5fb3, &[0xf2, 0x45, 0x0f, 0x78, 0xf5, 0x10, 0x10]),
+    (0x0f7_62b7, &[0xf2, 0x45, 0x0f, 0x78, 0xf5, 0x10, 0x10]),
+    (0x0f7_65b5, &[0xf2, 0x45, 0x0f, 0x78, 0xf5, 0x10, 0x10]),
+    (0x0f7_68b0, &[0xf2, 0x45, 0x0f, 0x78, 0xf5, 0x10, 0x10]),
+    (0x269_dcb2, &[0xf2, 0x0f, 0x78, 0xe5, 0x10, 0x30]),
+    (0x32b_c150, &[0xf2, 0x0f, 0x78, 0xc2, 0x10, 0x10]),
+    (0x43d_440e, &[0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x08]),
+    (0x43d_491b, &[0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x08]),
+    (0x455_bac7, &[0xf2, 0x0f, 0x78, 0xc9, 0x08, 0x10]),
+    (0x508_4782, &[0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x18]),
+    (0x546_d4a2, &[0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x18]),
+    (0x55b_1811, &[0xf2, 0x0f, 0x78, 0xc9, 0x08, 0x18]),
+];
+
+/// Probes CPUID for AMD SSE4a (`insertq`/`extrq`): leaf `0x8000_0001` ECX bit 6.
+pub fn host_has_sse4a() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        max_ext >= 0x8000_0001 && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 6)) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// Decodes `F2 [REX] 0F 78 /r(mod=11) len idx` into `(dst, src, len, idx)`.
+fn parse_insertq(b: &[u8]) -> Option<(u8, u8, u8, u8)> {
+    let (rex, rest) = match b {
+        [0xf2, rex @ 0x40..=0x4f, rest @ ..] => (*rex, rest),
+        [0xf2, rest @ ..] => (0x40, rest),
+        _ => return None,
+    };
+    let [0x0f, 0x78, modrm, len, idx] = *rest else { return None };
+    if modrm >> 6 != 3 || rex & 0x0a != 0 {
+        return None; // register form only; no REX.W/REX.X
+    }
+    let dst = ((modrm >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    let src = (modrm & 7) | if rex & 1 != 0 { 8 } else { 0 };
+    // Only fields whose mask fits a sign-extended imm32 and stay inside 64 bits.
+    if !(1..=31).contains(&len) || u32::from(len) + u32::from(idx) > 64 {
+        return None;
+    }
+    Some((dst, src, len, idx))
+}
+
+/// A native stub doing what `insertq xmm_dst, xmm_src, len, idx` does as
+/// `console_insn` emulates it (low quadword's field replaced, high quadword
+/// zeroed), then `jmp return_va`. Saves and restores `rax`, `rcx` and RFLAGS;
+/// legacy-SSE `movq` encodings leave the YMM upper halves as `insertq` did.
+fn build_insertq_stub(stub_va: usize, return_va: usize, dst: u8, src: u8, len: u8, idx: u8) -> Option<Vec<u8>> {
+    let rex = |xmm: u8| 0x48 | if xmm >= 8 { 0x04 } else { 0 };
+    let modrm = |xmm: u8, gpr: u8| 0xc0 | ((xmm & 7) << 3) | gpr;
+    let mask = (1u32 << len) - 1;
+    let mut c = Vec::with_capacity(64);
+    c.extend([0x50, 0x51, 0x9c]); // push rax ; push rcx ; pushfq
+    c.extend([0x66, rex(src), 0x0f, 0x7e, modrm(src, 0)]); // movq rax, xmm_src
+    c.extend([0x66, rex(dst), 0x0f, 0x7e, modrm(dst, 1)]); // movq rcx, xmm_dst
+    c.extend([0x48, 0x25]); // and rax, mask
+    c.extend(mask.to_le_bytes());
+    if idx != 0 {
+        c.extend([0x48, 0xc1, 0xc9, idx]); // ror rcx, idx
+    }
+    c.extend([0x48, 0x81, 0xe1]); // and rcx, ~mask (sign-extended)
+    c.extend((!mask).to_le_bytes());
+    c.extend([0x48, 0x09, 0xc1]); // or rcx, rax
+    if idx != 0 {
+        c.extend([0x48, 0xc1, 0xc1, idx]); // rol rcx, idx
+    }
+    c.extend([0x66, rex(dst), 0x0f, 0x6e, modrm(dst, 1)]); // movq xmm_dst, rcx (high quadword = 0)
+    c.extend([0x9d, 0x59, 0x58, 0xe9]); // popfq ; pop rcx ; pop rax ; jmp rel32
+    let rel = i32::try_from(return_va as i64 - (stub_va + c.len() + 4) as i64).ok()?;
+    c.extend(rel.to_le_bytes());
+    Some(c)
+}
+
+/// Redirects every byte-verified [`INSERTQ_SITES`] entry to a native stub on
+/// a page near the image. Returns `(patched, mismatched)`.
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(windows)]
+unsafe fn apply_insertq(base: usize, size: usize) -> (usize, usize) {
+    // SAFETY: forwarded.
+    unsafe { apply_insertq_sites(base, size, INSERTQ_SITES) }
+}
+
+#[cfg(windows)]
+unsafe fn apply_insertq_sites(base: usize, size: usize, sites: &[(usize, &[u8])]) -> (usize, usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: the caller's mapped, readable image.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    let mut mismatched = 0;
+    let matched: Vec<(usize, usize, (u8, u8, u8, u8))> = sites
+        .iter()
+        .filter_map(|&(rva, expected)| {
+            let ok = image.get(rva..rva.saturating_add(expected.len())) == Some(expected);
+            match (ok, parse_insertq(expected)) {
+                (true, Some(ops)) if expected.len() >= 5 => Some((rva, expected.len(), ops)),
+                _ => {
+                    mismatched += 1;
+                    None
+                }
+            }
+        })
+        .collect();
+    if matched.is_empty() {
+        return (0, mismatched);
+    }
+    let Ok(page) = crate::tls::near(base, size) else {
+        return (0, mismatched);
+    };
+    let mut cursor = 0usize;
+    let mut staged = Vec::with_capacity(matched.len());
+    for (rva, len, (dst, src, flen, idx)) in matched {
+        cursor = cursor.next_multiple_of(16);
+        let stub_va = page as usize + cursor;
+        let site_va = base + rva;
+        let Some(code) = build_insertq_stub(stub_va, site_va + len, dst, src, flen, idx) else {
+            continue;
+        };
+        if cursor + code.len() > 4096 || i32::try_from(stub_va as i64 - (site_va as i64 + 5)).is_err() {
+            continue;
+        }
+        // SAFETY: our fresh writable page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(cursor), code.len()) };
+        staged.push((site_va, len, stub_va));
+        cursor += code.len();
+    }
+    let mut old = 0;
+    // SAFETY: the page is ours; made executable before any site jumps to it.
+    if staged.is_empty() || unsafe { VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        return (0, mismatched);
+    }
+    // SAFETY: as above.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), page.cast(), cursor) };
+    let mut patched = 0;
+    for (site_va, len, stub_va) in staged {
+        let rel = (stub_va as i64 - (site_va as i64 + 5)) as i32;
+        let mut patch = vec![0x90u8; len];
+        patch[0] = 0xe9;
+        patch[1..5].copy_from_slice(&rel.to_le_bytes());
+        let mut old = 0;
+        // SAFETY: a byte-verified whole instruction in the mapped image; no title thread runs yet.
+        unsafe {
+            if VirtualProtect(site_va as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                std::ptr::copy_nonoverlapping(patch.as_ptr(), site_va as *mut u8, len);
+                VirtualProtect(site_va as *const _, len, old, &mut old);
+                FlushInstructionCache(GetCurrentProcess(), site_va as *const _, len);
+                patched += 1;
+            }
+        }
+    }
+    (patched, mismatched)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_insertq_site_parses() {
+        for &(rva, bytes) in INSERTQ_SITES {
+            assert!(parse_insertq(bytes).is_some(), "site {rva:#x}");
+        }
+        assert_eq!(parse_insertq(&[0xf2, 0x44, 0x0f, 0x78, 0xcf, 0x08, 0x00]), Some((9, 7, 8, 0)));
+        assert_eq!(parse_insertq(&[0xf2, 0x45, 0x0f, 0x78, 0xdc, 0x10, 0x10]), Some((11, 12, 16, 16)));
+        assert_eq!(parse_insertq(&[0xf2, 0x0f, 0x78, 0xe5, 0x10, 0x30]), Some((4, 5, 16, 48)));
+        // Memory form and REX.W refused.
+        assert_eq!(parse_insertq(&[0xf2, 0x0f, 0x78, 0x00, 0x10, 0x10]), None);
+        assert_eq!(parse_insertq(&[0xf2, 0x48, 0x0f, 0x78, 0xc1, 0x10, 0x10]), None);
+    }
+
+    /// Runs each distinct site shape's stub on real registers and compares
+    /// with `insertq` as `console_insn` emulates it.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn insertq_stubs_match_emulation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        fn reference(dst: u64, src: u64, len: u8, idx: u8) -> u64 {
+            let mask = (1u64 << len) - 1;
+            (dst & !(mask << idx)) | ((src & mask) << idx)
+        }
+        let mut shapes: Vec<(u8, u8, u8, u8)> = INSERTQ_SITES.iter().filter_map(|s| parse_insertq(s.1)).collect();
+        shapes.sort();
+        shapes.dedup();
+        // SAFETY: a fresh RWX test page, freed before returning; the code
+        // written is a wrapper that loads xmm registers from memory, runs the
+        // stub and stores them back.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            for (dst, src, len, idx) in shapes {
+                // Wrapper (rcx = 32-byte buffer: [dst lo, dst hi, src lo, src hi]):
+                //   push rbx; mov rbx, rcx
+                //   movdqu xmm_dst, [rbx]; movdqu xmm_src, [rbx+16]   (dst loaded last when equal)
+                //   <jmp stub> ; (stub returns here)
+                //   movdqu [rbx], xmm_dst ; pop rbx ; ret
+                let rexr = |x: u8| if x >= 8 { Some(0x44u8) } else { None };
+                let load = |x: u8, disp: u8| {
+                    let mut v = vec![0xf3];
+                    v.extend(rexr(x));
+                    v.extend([0x0f, 0x6f, 0x43 | ((x & 7) << 3), disp]);
+                    v
+                };
+                let mut w = vec![0x53, 0x48, 0x89, 0xcb];
+                w.extend(load(src, 16));
+                w.extend(load(dst, 0));
+                let site = w.len();
+                w.extend([0xe9, 0, 0, 0, 0]);
+                let ret_at = w.len();
+                let mut store = vec![0xf3];
+                store.extend(rexr(dst));
+                store.extend([0x0f, 0x7f, 0x03 | ((dst & 7) << 3)]);
+                w.extend(store);
+                w.extend([0x5b, 0xc3]);
+                // Save/restore xmm6..xmm15 around the whole thing in a prologue/epilogue.
+                let mut pro = vec![0x48, 0x81, 0xec, 0xa8, 0, 0, 0]; // sub rsp, 0xa8
+                let mut epi = Vec::new();
+                let mut saved: Vec<u8> = [dst, src].into_iter().filter(|&x| x >= 6).collect();
+                saved.dedup();
+                for (i, x) in saved.into_iter().enumerate() {
+                    let off = (i * 16) as u8;
+                    let mut s = vec![0xf3];
+                    s.extend(rexr(x));
+                    s.extend([0x0f, 0x7f, 0x44 | ((x & 7) << 3), 0x24, off]);
+                    pro.extend(s);
+                    let mut l = vec![0xf3];
+                    l.extend(rexr(x));
+                    l.extend([0x0f, 0x6f, 0x44 | ((x & 7) << 3), 0x24, off]);
+                    epi.extend(l);
+                }
+                epi.extend([0x48, 0x81, 0xc4, 0xa8, 0, 0, 0]); // add rsp, 0xa8
+                // Final layout: pro | w (without its final ret) | epi | ret
+                let ret_pos = w.len() - 1;
+                w.truncate(ret_pos);
+                let mut code = pro.clone();
+                let base_off = code.len();
+                code.extend(&w);
+                code.extend(&epi);
+                code.push(0xc3);
+                let entry = page as usize;
+                let site_va = entry + base_off + site;
+                let ret_va = entry + base_off + ret_at;
+                let stub_va = entry + 0x800;
+                let stub = build_insertq_stub(stub_va, ret_va, dst, src, len, idx).unwrap();
+                let rel = (stub_va as i64 - (site_va as i64 + 5)) as i32;
+                code[base_off + site + 1..base_off + site + 5].copy_from_slice(&rel.to_le_bytes());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), stub_va as *mut u8, stub.len());
+                let f: extern "system" fn(*mut u64) = std::mem::transmute(entry);
+                for (d, s) in [(0x1122_3344_5566_7788u64, 0xa1b2_c3d4_e5f6_0718u64), (u64::MAX, 0), (0, u64::MAX)] {
+                    let mut buf = [d, 0xdead_beef_dead_beef, s, 0x0bad_f00d_0bad_f00d];
+                    f(buf.as_mut_ptr());
+                    let want = if dst == src { reference(d, d, len, idx) } else { reference(d, s, len, idx) };
+                    assert_eq!(buf[0], want, "insertq xmm{dst}, xmm{src}, {len}, {idx}");
+                    assert_eq!(buf[1], 0, "high quadword zeroed as console_insn does");
+                }
+            }
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
