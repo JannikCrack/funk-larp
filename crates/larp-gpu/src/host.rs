@@ -705,6 +705,35 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// The PC's memory for the memory line: physical RAM available and total,
+/// commit charged and its limit (RAM + page file), and this process's
+/// commit (private bytes), in bytes. A run that suddenly slows with the
+/// process's resident memory cut in half says here whether Windows was
+/// short of RAM or commit at the time (it trims working sets then and moves
+/// GPU memory to system RAM).
+pub(crate) fn pc_memory() -> Option<[u64; 5]> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    Some([
+        m.ullAvailPhys,
+        m.ullTotalPhys,
+        m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+        m.ullTotalPageFile,
+        c.PagefileUsage as u64,
+    ])
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.

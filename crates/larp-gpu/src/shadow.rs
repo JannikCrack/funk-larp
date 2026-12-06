@@ -1698,6 +1698,17 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    if let Some([avail, total, commit, limit, ours]) = crate::host::pc_memory() {
+        const GIB: f64 = (1u64 << 30) as f64;
+        tracing::info!(
+            "  PC: {:.1} of {:.1} GB RAM available, commit {:.1} of {:.1} GB (this process {:.1} GB)",
+            avail as f64 / GIB,
+            total as f64 / GIB,
+            commit as f64 / GIB,
+            limit as f64 / GIB,
+            ours as f64 / GIB,
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
