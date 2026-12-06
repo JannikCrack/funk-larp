@@ -409,6 +409,8 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if let Some(Ok(patched)) = crate::postfx::translate_if_stripped(container, &c, &programs) {
+        patched
     } else {
         crate::shader_cache::host_shader(container)?
     };

@@ -270,6 +270,8 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Screen-effect binary patches (opt-in, byte-verified against 1.0.2.1).
+    apply_screen_effect_patches(&image);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -808,5 +810,39 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+fn env_flag_on(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Applies opt-in binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`,
+/// `LARP_NO_LENS_FLARE`) to the mapped title image before any title thread runs.
+fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
+    use larp_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+    let base = image.base();
+    let size = image.info().size_of_image as usize;
+
+    if env_flag_on("LARP_NO_AIM_VIGNETTE") {
+        // SAFETY: image is mapped and readable; no title thread has started yet.
+        match unsafe { apply_aim_vignette(base, size) } {
+            Patched::Done => tracing::info!("vi_patch: aim/fast-movement vignette disabled (LARP_NO_AIM_VIGNETTE=1)"),
+            Patched::Differs => tracing::warn!("vi_patch: aim vignette bytes differ from 1.0.2.1; left untouched"),
+            Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch aim vignette"),
+        }
+    }
+    if env_flag_on("LARP_NO_LENS_FLARE") {
+        // SAFETY: image is mapped and readable; no title thread has started yet.
+        match unsafe { apply_lens_flare(base, size) } {
+            Patched::Done => tracing::info!("vi_patch: lens flare disabled (LARP_NO_LENS_FLARE=1)"),
+            Patched::Differs => tracing::warn!("vi_patch: lens flare call bytes differ from 1.0.2.1; left untouched"),
+            Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch lens flare"),
+        }
     }
 }
