@@ -639,6 +639,12 @@ fn bg_memory_ok() -> Result<(), &'static str> {
     const MIN_VRAM_FREE_BYTES: u64 = 1536 << 20; // Keep >= 1.5 GiB free local VRAM headroom
     const MAX_SHARED_VRAM_BYTES: u64 = 2560 << 20; // Stop if shared system VRAM >= 2.5 GiB
     const MAX_PRIVATE_BYTES: u64 = 18 << 30; // Stop if private resident RAM >= 18 GiB
+    // Stop if Windows commit (RAM + page file) has under 6 GiB left or the PC
+    // under 4 GiB of RAM available: kept pipelines are charged to commit, not
+    // to the working set, and the 17:32 run grew this process to 32.7 GB of
+    // commit (16 GB resident) until the PC had 1.9 GB of RAM left.
+    const MIN_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
+    const MIN_AVAILABLE_RAM_BYTES: u64 = 4 << 30;
 
     static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
     static LAST_REASON: AtomicU8 = AtomicU8::new(0);
@@ -649,6 +655,8 @@ fn bg_memory_ok() -> Result<(), &'static str> {
             0 => Ok(()),
             1 => Err("local VRAM headroom < 1.5 GiB"),
             2 => Err("shared VRAM >= 2.5 GiB"),
+            4 => Err("Windows commit headroom < 6 GiB"),
+            5 => Err("available RAM < 4 GiB"),
             _ => Err("private resident RAM >= 18 GiB"),
         };
     }
@@ -666,6 +674,14 @@ fn bg_memory_ok() -> Result<(), &'static str> {
     if crate::host::private_resident() >= MAX_PRIVATE_BYTES {
         LAST_REASON.store(3, Ordering::Relaxed);
         return Err("private resident RAM >= 18 GiB");
+    }
+    if SystemCommit::sample().is_some_and(|c| c.headroom() < MIN_COMMIT_HEADROOM_BYTES) {
+        LAST_REASON.store(4, Ordering::Relaxed);
+        return Err("Windows commit headroom < 6 GiB");
+    }
+    if crate::host::available_physical_ram().is_some_and(|a| a < MIN_AVAILABLE_RAM_BYTES) {
+        LAST_REASON.store(5, Ordering::Relaxed);
+        return Err("available RAM < 4 GiB");
     }
     LAST_REASON.store(0, Ordering::Relaxed);
     Ok(())
