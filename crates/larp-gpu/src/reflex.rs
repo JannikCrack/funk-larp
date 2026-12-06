@@ -385,6 +385,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::host::hint_hot_title_thread("title-update");
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -437,6 +438,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::host::hint_hot_title_thread("title-render");
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

@@ -449,13 +449,10 @@ fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
-/// Sets a soft P-core ideal processor hint on `thread` without restricting its
-/// affinity mask (used for latency-sensitive layer frame threads in hybrid mode).
-fn hint_ideal(thread: *mut c_void, p_cores: usize, side: Side) {
-    let slot = IDEAL_NEXT.fetch_add(1, Relaxed);
-    let Some(cpu) = nth_set_bit(p_cores, slot) else {
-        return;
-    };
+/// Sets a soft P-core ideal processor hint on `thread` for a specific P-core
+/// slot without restricting its affinity mask.
+fn hint_ideal_slot(thread: *mut c_void, p_cores: usize, slot: u64, side: Side) -> Option<u32> {
+    let cpu = nth_set_bit(p_cores, slot)?;
     let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
     if set_ideal(thread, cpu) == u32::MAX {
         if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
@@ -465,9 +462,18 @@ fn hint_ideal(thread: *mut c_void, p_cores: usize, side: Side) {
                 "thread placement: SetThreadIdealProcessor refused"
             );
         }
-        return;
+        return None;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    Some(cpu)
+}
+
+/// Sets a soft P-core ideal processor hint on `thread` without restricting its
+/// affinity mask (used for latency-sensitive layer frame threads and critical
+/// title pipeline threads in hybrid mode).
+fn hint_ideal(thread: *mut c_void, p_cores: usize, side: Side) {
+    let slot = IDEAL_NEXT.fetch_add(1, Relaxed);
+    let _ = hint_ideal_slot(thread, p_cores, slot, side);
 }
 
 fn current_thread() -> *mut c_void {
@@ -636,6 +642,22 @@ fn placed(mask: u64) -> Placed {
     }
 }
 
+/// Whether a console affinity mask represents a focused, latency-critical title
+/// thread (1-2 dedicated console cores, outside the 5-core recording pool 8-12)
+/// that benefits from a soft P-core ideal-processor hint in hybrid mode.
+fn hybrid_focused_slot(mask: u64) -> Option<u64> {
+    if mask == 0 || (mask >> CONSOLE_PROCESSORS) != 0 {
+        return None;
+    }
+    // Console processors 8..=12 are the recording worker pool; wide masks (>=3 bits)
+    // are general job/streaming pools that should stay free across all 20 cores.
+    if mask.count_ones() <= 2 && (mask & 0x1F00) == 0 {
+        Some(u64::from(mask.trailing_zeros()))
+    } else {
+        None
+    }
+}
+
 /// Says each mask of console processors the title places threads with once,
 /// with what became of it.
 fn said(mask: u64, host: Option<u64>, done: bool) {
@@ -653,6 +675,27 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
             "thread placement: the title places a thread on console processors; it runs on the host's"
         ),
         None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+    }
+}
+
+/// Logs each console mask once in hybrid mode along with any soft P-core hint applied.
+fn said_hybrid(mask: u64, ideal_cpu: Option<u32>) {
+    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&mask) {
+        return;
+    }
+    said.push(mask);
+    match ideal_cpu {
+        Some(cpu) => tracing::info!(
+            console = listed(mask),
+            ideal_p_core = cpu,
+            "thread placement: hybrid mode gave focused title thread a soft P-core ideal hint"
+        ),
+        None => tracing::info!(
+            console = listed(mask),
+            "thread placement: hybrid mode kept title thread pool unbound across all cores"
+        ),
     }
 }
 
@@ -681,7 +724,14 @@ pub extern "system" fn SetThreadGroupAffinity(
             done
         }
         Placed::Dropped => {
-            said(asked.mask as u64, None, true);
+            let mask_u64 = asked.mask as u64;
+            if let Plan::Hybrid { p_cores, .. } = plan() {
+                let ideal = hybrid_focused_slot(mask_u64)
+                    .and_then(|slot| hint_ideal_slot(thread, p_cores, slot, Side::Title));
+                said_hybrid(mask_u64, ideal);
+            } else {
+                said(mask_u64, None, true);
+            }
             if previous.is_null() {
                 return 1;
             }
@@ -837,5 +887,21 @@ mod tests {
             assert_eq!(nth_set_bit(p_mask, i as u64), Some(cpu));
         }
         assert_eq!(nth_set_bit(0, 0), None);
+    }
+
+    #[test]
+    fn hybrid_focused_slot_picks_only_dedicated_title_cores() {
+        // Dedicated 1-core and 2-core console masks (outside recording pool 8-12).
+        assert_eq!(hybrid_focused_slot(1 << 0), Some(0));
+        assert_eq!(hybrid_focused_slot(1 << 13), Some(13));
+        assert_eq!(hybrid_focused_slot((1 << 2) | (1 << 3)), Some(2));
+        // Recording pool (8..=12 = 0x1F00) and any subset of it stays unbound.
+        assert_eq!(hybrid_focused_slot(0x1F00), None);
+        assert_eq!(hybrid_focused_slot(1 << 8), None);
+        // Wide worker masks (>= 3 cores) and invalid masks stay unbound.
+        assert_eq!(hybrid_focused_slot(0x00FF), None);
+        assert_eq!(hybrid_focused_slot(0x3FFF), None);
+        assert_eq!(hybrid_focused_slot(0), None);
+        assert_eq!(hybrid_focused_slot(1 << 15), None);
     }
 }

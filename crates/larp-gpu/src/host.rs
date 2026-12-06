@@ -1895,6 +1895,25 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Applies the frame-thread placement hook once per calling thread for
+/// latency-critical title pipeline threads (update, render, submit). In
+/// hybrid mode this assigns each critical thread a soft P-core ideal-processor
+/// hint without restricting its affinity mask.
+#[inline]
+pub(crate) fn hint_hot_title_thread(role: &'static str) {
+    thread_local! {
+        static HINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if HINTED.with(|c| !c.replace(true)) && ON_FRAME_THREAD.get().is_some() {
+        frame_thread();
+        tracing::info!(
+            role,
+            tid = thread_id(),
+            "thread placement: applied P-core frame-thread hint to critical title thread"
+        );
+    }
+}
+
 /// Called first by non-frame background threads so hybrid CPUs can run them
 /// on efficiency cores away from frame-critical work.
 pub(crate) fn background_thread() {

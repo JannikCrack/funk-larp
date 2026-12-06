@@ -103,27 +103,83 @@ impl Live {
     }
 }
 
+/// Shards for [`TRACK`] (64 cache-line-aligned RwLocks eliminate cross-core lock
+/// contention across recording threads 5-7 on cache misses).
+const TRACK_SHARDS: usize = 64;
+const TRACK_TLS_SLOTS: usize = 256;
+const SHADOW_TLS_SLOTS: usize = 64;
+
+#[repr(align(64))]
+struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: [TrackShard; TRACK_SHARDS] = [const { TrackShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
+
+#[inline(always)]
+fn track_hash(entry: usize) -> usize {
+    (entry >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline(always)]
+fn track_shard(entry: usize) -> usize {
+    (track_hash(entry) >> 58) & (TRACK_SHARDS - 1)
+}
+
+thread_local! {
+    /// Direct-mapped per-thread cache of `(entry -> &'static [AtomicU64; 6])`.
+    /// Valid for the lifetime of the process because cells are leaked `'static`
+    /// and `track_made` zeroes the atomics in place without moving the pointer.
+    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SLOTS]> =
+        const { std::cell::UnsafeCell::new([(0, std::ptr::null()); TRACK_TLS_SLOTS]) };
+    /// Direct-mapped per-thread cache of `((row, thread_slot, index) -> &'static View)`.
+    static SHADOW_TLS: std::cell::UnsafeCell<[((usize, usize, usize), usize); SHADOW_TLS_SLOTS]> =
+        const { std::cell::UnsafeCell::new([((0, 0, 0), 0); SHADOW_TLS_SLOTS]) };
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
+    let tls_idx = (track_hash(entry) >> 56) & (TRACK_TLS_SLOTS - 1);
+    let cached = TRACK_TLS.with(|cache| {
+        // SAFETY: thread-local cell accessed strictly without re-entrancy.
+        let slot_ref = unsafe { &(*cache.get())[tls_idx] };
+        if slot_ref.0 == entry && !slot_ref.1.is_null() {
+            Some(slot_ref.1)
+        } else {
+            None
+        }
+    });
+    if let Some(cells) = cached {
+        // SAFETY: `cells` is a `'static` Box::leak pointer to `[AtomicU64; 6]`.
+        return unsafe { &(*cells)[at] };
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let shard = &TRACK[track_shard(entry)].0;
+    let cells: &'static [std::sync::atomic::AtomicU64; 6] = if let Some(found) =
+        shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied())
+    {
+        found
+    } else {
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default)
+            .entry(entry)
+            .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+    };
+    let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+    TRACK_TLS.with(|cache| {
+        // SAFETY: thread-local cell accessed strictly without re-entrancy.
+        unsafe { (*cache.get())[tls_idx] = (entry, ptr) };
+    });
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = &TRACK[track_shard(entry)].0;
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -147,10 +203,30 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+    let tls_idx = (row.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((scaled >> 4).wrapping_mul(0x517C_C1B7_2722_0A95)) ^ index)
+        & (SHADOW_TLS_SLOTS - 1);
+    let cached = SHADOW_TLS.with(|cache| {
+        // SAFETY: thread-local cell accessed strictly without re-entrancy.
+        let slot_ref = unsafe { &(*cache.get())[tls_idx] };
+        if slot_ref.0 == key && slot_ref.1 != 0 {
+            Some(slot_ref.1)
+        } else {
+            None
+        }
+    });
+    let view = cached.unwrap_or_else(|| {
+        let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let addr = known.unwrap_or_else(|| {
+            let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default)
+                .entry(key)
+                .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        SHADOW_TLS.with(|cache| {
+            // SAFETY: thread-local cell accessed strictly without re-entrancy.
+            unsafe { (*cache.get())[tls_idx] = (key, addr) };
+        });
+        addr
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
@@ -794,4 +870,32 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_cell_tls_and_track_made_share_and_zero_cells() {
+        let entry = 0x1234_5670usize;
+        let p0 = track_cell(entry, 5, 0);
+        let p1 = track_cell(entry, 5, 0);
+        assert_eq!(p0, p1);
+        let p_other = track_cell(entry, 7, 1);
+        assert_ne!(p0, p_other);
+        // SAFETY: `p0` and `p_other` point into the leaked `[AtomicU64; 6]`.
+        unsafe {
+            (*p0).store(0xDEAD_BEEF, Ordering::Relaxed);
+            (*p_other).store(0xCAFE_BABE, Ordering::Relaxed);
+        }
+        track_made(entry, 0);
+        // SAFETY: same leaked cell; `track_made` zeroes in place without moving it.
+        unsafe {
+            assert_eq!((*p0).load(Ordering::Relaxed), 0);
+            assert_eq!((*p_other).load(Ordering::Relaxed), 0);
+        }
+        // Subsequent TLS lookup returns the exact same pointer.
+        assert_eq!(track_cell(entry, 5, 0), p0);
+    }
 }
