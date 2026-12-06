@@ -135,6 +135,9 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
 }
 
 impl Api {
@@ -318,9 +321,41 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_dualsense: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// Last adaptive-trigger effects sent to a DualSense via `SDL_SendGamepadEffect`.
+    triggers: super::playstation::Triggers,
+}
+
+/// Builds SDL3's 47-byte `DS5EffectsState_t` payload (bytes 1..48 of the USB
+/// output report, no report ID) for changed left/right adaptive-trigger effects.
+/// Returns `None` when neither trigger changed.
+fn ds5_trigger_effect_packet(
+    prev: super::playstation::Triggers,
+    next: super::playstation::Triggers,
+) -> Option<[u8; 47]> {
+    let mut payload = [0u8; 47];
+    if next.right != prev.right {
+        let right = if next.right[0] != 0 {
+            next.right
+        } else {
+            super::playstation::effect_off()
+        };
+        payload[0] |= 0x04;
+        payload[10..21].copy_from_slice(&right);
+    }
+    if next.left != prev.left {
+        let left = if next.left[0] != 0 {
+            next.left
+        } else {
+            super::playstation::effect_off()
+        };
+        payload[0] |= 0x08;
+        payload[21..32].copy_from_slice(&left);
+    }
+    (payload[0] != 0).then_some(payload)
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -471,14 +506,30 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let (vendor, product) = unsafe {
+                (
+                    (self.api.get_gamepad_vendor)(gamepad),
+                    (self.api.get_gamepad_product)(gamepad),
+                )
+            };
+            let is_dualsense = super::playstation::Sony::of(vendor, product)
+                == Some(super::playstation::Sony::DualSense);
+            tracing::info!(
+                slot,
+                vendor = format_args!("{vendor:#06x}"),
+                product = format_args!("{product:#06x}"),
+                dualsense_triggers = is_dualsense && super::playstation::enabled(),
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_dualsense,
                 raw,
                 rumble: None,
+                triggers: super::playstation::Triggers::default(),
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -518,13 +569,36 @@ impl Thread<'_> {
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. Also
+    /// forwards DualSense adaptive triggers via `SDL_SendGamepadEffect` when
+    /// `LARP_DS_TRIGGERS` is enabled.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let ds_triggers = super::playstation::enabled().then(super::playstation::triggers);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            if let Some(wanted) = ds_triggers.filter(|_| pad.is_dualsense)
+                && let Some(payload) = ds5_trigger_effect_packet(pad.triggers, wanted)
+            {
+                // SAFETY: an open DualSense gamepad and 47-byte DS5EffectsState_t payload.
+                let ok = unsafe {
+                    (self.api.send_gamepad_effect)(
+                        pad.gamepad,
+                        payload.as_ptr().cast(),
+                        payload.len() as c_int,
+                    )
+                };
+                if !ok {
+                    tracing::debug!(
+                        slot,
+                        "host pads: SDL_SendGamepadEffect for DualSense triggers failed: {}",
+                        self.api.error()
+                    );
+                }
+                pad.triggers = wanted;
+            }
             let held = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
@@ -557,11 +631,51 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            if pad.is_dualsense && pad.triggers != super::playstation::Triggers::default() {
+                if let Some(payload) =
+                    ds5_trigger_effect_packet(pad.triggers, super::playstation::Triggers::default())
+                {
+                    // SAFETY: release adaptive trigger motors cleanly before closing.
+                    unsafe {
+                        (self.api.send_gamepad_effect)(
+                            pad.gamepad,
+                            payload.as_ptr().cast(),
+                            payload.len() as c_int,
+                        );
+                    }
+                }
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::gameinput::playstation::{Triggers, effect_off, title_presets};
+
+    #[test]
+    fn ds5_trigger_effect_packet_encodes_changes_and_releases_cleanly() {
+        let empty = Triggers::default();
+        assert!(ds5_trigger_effect_packet(empty, empty).is_none());
+
+        let active = Triggers {
+            left: title_presets::resistance(title_presets::VEH_BRAKE_HEAVY),
+            right: title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER),
+        };
+        let pkt = ds5_trigger_effect_packet(empty, active).expect("both triggers active");
+        assert_eq!(pkt[0], 0x0C);
+        assert_eq!(&pkt[10..21], &active.right);
+        assert_eq!(&pkt[21..32], &active.left);
+
+        let release = ds5_trigger_effect_packet(active, empty).expect("release both triggers");
+        assert_eq!(release[0], 0x0C);
+        assert_eq!(&release[10..21], &effect_off());
+        assert_eq!(&release[21..32], &effect_off());
     }
 }
 
