@@ -64,6 +64,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// When ([`now_ms`]) the budgeted wait first dropped a draw with it
+    /// (0: never). Within [`pipeline_drop_window`] of that, later asks drop
+    /// without waiting while a worker makes it, instead of a full wait.
+    dropped_at_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -90,6 +94,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -110,6 +115,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -859,6 +865,8 @@ pub(crate) struct WindowWaits {
     pub(crate) from_blob: u64,
     pub(crate) compiled: u64,
     pub(crate) revived: u64,
+    /// Draws dropped for a graphics pipeline still being made (budget ran out, or inside the drop window).
+    pub(crate) dropped: u64,
 }
 
 impl WindowWaits {
@@ -869,8 +877,8 @@ impl WindowWaits {
 
 /// Title-thread pipeline waits since the last perf-line read:
 /// `[0]` made_here count, `[1]` made_here_us, `[2]` total waits, `[3]` total wait_us,
-/// `[4..8]` waits by kind (`gfx`, `mesh`, `quad`, `comp`), `[8]` from_blob, `[9]` compiled.
-static WINDOW_WAITS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// `[4..8]` waits by kind (`gfx`, `mesh`, `quad`, `comp`), `[8]` from_blob, `[9]` compiled, `[10]` draws dropped.
+static WINDOW_WAITS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static WINDOW_LONGEST: Mutex<(u64, usize)> = Mutex::new((0, 0));
 
 fn record_window_wait(kind: usize, us: u64) {
@@ -884,7 +892,7 @@ fn record_window_wait(kind: usize, us: u64) {
 }
 
 pub(crate) fn take_window_waits() -> WindowWaits {
-    let raw = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| WINDOW_WAITS[i].swap(0, Ordering::Relaxed));
+    let raw = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i| WINDOW_WAITS[i].swap(0, Ordering::Relaxed));
     let (longest_us, longest_kind) = {
         let mut l = WINDOW_LONGEST.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *l;
@@ -902,6 +910,7 @@ pub(crate) fn take_window_waits() -> WindowWaits {
         from_blob: raw[8],
         compiled: raw[9],
         revived: WINDOW_REVIVED.swap(0, Ordering::Relaxed),
+        dropped: raw[10],
     }
 }
 
@@ -940,6 +949,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+<<<<<<< HEAD
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -952,6 +962,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // back to the already-compiled `base` pipeline while workers compile
                 // this variant in the background. Spend 0 ms of the frame's wait
                 // budget so normal pipelines keep the full budget.
+=======
+        let dropped_once = p.dropped_once.load(Ordering::Relaxed);
+        if !p.lasting()
+            && dropped_once
+            && pipeline_wait_budget().is_some()
+            && drop_window_open(p.dropped_at_ms.load(Ordering::Relaxed), now_ms(), pipeline_drop_window())
+        {
+            // Inside the drop window (`LARP_PIPELINE_DROP_MS`): a worker is
+            // making it (asked for at the front of the queue above); this
+            // draw is dropped without waiting, so a multi-second compile
+            // shows as a late object instead of a frozen frame. Past the
+            // window the next ask waits in full (below), as before.
+            WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
+        } else if !p.lasting()
+            && !dropped_once
+            && let Some(budget) = pipeline_wait_budget()
+        {
+            wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() {
+                // This pipeline has now lost a draw to the budget once;
+                // the next ask waits in full (below), so an unknown
+                // one-time draw can only be lost once, never forever
+                // (unless the drop window, above, is still open).
+                p.dropped_at_ms.store(now_ms(), Ordering::Relaxed);
+                p.dropped_once.store(true, Ordering::Relaxed);
+                WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
+>>>>>>> b5352f2 (pipeline/make: opt-in drop window so slow first-time compiles pop in late instead of freezing)
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
@@ -1031,6 +1068,40 @@ fn quad_variant_waits() -> bool {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Milliseconds since the first call, never 0 (0 means "never" in
+/// [`Pending::dropped_at_ms`]).
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Whether a pipeline first budget-dropped at `dropped_at` (ms, 0: never)
+/// may still be dropped without a wait at `now`.
+fn drop_window_open(dropped_at: u64, now: u64, window: Option<Duration>) -> bool {
+    let Some(window) = window else { return false };
+    dropped_at != 0 && now.saturating_sub(dropped_at) < window.as_millis() as u64
+}
+
+/// Opt-in drop window (`LARP_PIPELINE_DROP_MS=<ms>`, needs
+/// `LARP_PIPELINE_WAIT_MS`): after a non-lasting graphics pipeline's first
+/// budgeted wait runs out, its draws keep being dropped (no wait) for this
+/// long while a worker makes it, and only then does an ask wait in full.
+/// Unset or 0 keeps upstream's drop-once behaviour (#335).
+fn pipeline_drop_window() -> Option<Duration> {
+    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let window = parse_wait_budget(std::env::var("LARP_PIPELINE_DROP_MS").ok().as_deref());
+        if let Some(d) = window {
+            tracing::info!(
+                window_ms = d.as_millis() as u64,
+                "pipelines: graphics pipelines still being made are dropped without a wait for this long \
+                 after their first budget drop (LARP_PIPELINE_DROP_MS)"
+            );
+        }
+        window
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -2606,6 +2677,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
@@ -2697,6 +2769,21 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+=======
+    fn drop_window_only_opens_after_a_first_drop_and_closes_on_time() {
+        let w = Some(Duration::from_millis(1000));
+        // No window configured: upstream drop-once behaviour.
+        assert!(!drop_window_open(500, 600, None));
+        // Never dropped yet.
+        assert!(!drop_window_open(0, 600, w));
+        // Inside the window.
+        assert!(drop_window_open(500, 500, w));
+        assert!(drop_window_open(500, 1499, w));
+        // Window over: the next ask waits in full.
+        assert!(!drop_window_open(500, 1500, w));
+        assert!(!drop_window_open(500, 9000, w));
+        assert!(now_ms() >= 1);
+>>>>>>> b5352f2 (pipeline/make: opt-in drop window so slow first-time compiles pop in late instead of freezing)
     }
 
     #[test]

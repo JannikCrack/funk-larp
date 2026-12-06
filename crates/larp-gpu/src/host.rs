@@ -13625,12 +13625,14 @@ impl Meter {
                 })
                 .unwrap_or_default();
             let pw = crate::pipeline::take_window_waits();
-            let pwait = if pw.made_here > 0 || pw.waits > 0 || pw.revived > 0 {
-                let revived_part = if pw.revived > 0 {
-                    format!(", revived={}", pw.revived)
-                } else {
-                    String::new()
-                };
+            let pwait = if pw.made_here > 0 || pw.waits > 0 || pw.revived > 0 || pw.dropped > 0 {
+                let mut revived_part = String::new();
+                if pw.revived > 0 {
+                    revived_part.push_str(&format!(", revived={}", pw.revived));
+                }
+                if pw.dropped > 0 {
+                    revived_part.push_str(&format!(", late_drops={}", pw.dropped));
+                }
                 format!(
                     "; pipeline waits: {} ({:.0} ms, max {:.0} ms {}, {} made_here in {:.0} ms [gfx={} mesh={} quad={} comp={}, blob={} new={}]{revived_part})",
                     pw.waits,
