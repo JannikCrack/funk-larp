@@ -39,6 +39,11 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float wb_r;
+    float wb_g;
+    float wb_b;
+    float contrast;
+    float saturation;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,6 +66,25 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 apply_grade(float3 lin, bool do_grade) {
+    lin *= exposure_mul;
+    if (do_grade) {
+        float3 wb = float3(wb_r, wb_g, wb_b);
+        float3 balanced = lin * wb;
+        float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+        float hi = saturate((lum - 0.85) / 0.35);
+        lin = lerp(balanced, lin, hi * 0.55);
+        if (contrast != 1.0) {
+            lin = max(lin, 0.0);
+            lin = 0.18 * pow(max(lin / 0.18, 1e-6), contrast);
+        }
+        if (saturation != 1.0) {
+            float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
+            lin = max(lerp(float3(l, l, l), lin, saturation), 0.0);
+        }
+    }
+    return lin;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
@@ -74,12 +98,15 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
-    if (exposure_mul != 1.0) {
+    bool do_grade = (flags & 4u) != 0u;
+    if (exposure_mul != 1.0 || do_grade) {
         if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+            float pw = max(paper_white_nits, 1.0);
+            float3 lin = pq_to_linear(col.rgb) / pw;
+            col.rgb = linear_to_pq(apply_grade(lin, do_grade) * pw);
         } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
+            float3 lin = pow(max(col.rgb, 0.0), 2.2);
+            col.rgb = pow(saturate(apply_grade(lin, do_grade)), 1.0 / 2.2);
         }
     }
     return col;
@@ -88,6 +115,13 @@ float4 texel(Corner c) : SV_Target {
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+/// Live color-grade preset: 0 = off, 1 = neutral, 2 = crisp natural, 3 = cool, 4 = vivid.
+static COLOR_PRESET: AtomicU32 = AtomicU32::new(0);
+/// Live additive temperature (-1.0..=1.0), tint (-0.5..=0.5), and multipliers for contrast/saturation (f32 bits).
+static COLOR_TEMP: AtomicU32 = AtomicU32::new(0);
+static COLOR_TINT: AtomicU32 = AtomicU32::new(0);
+static COLOR_CONTRAST: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static COLOR_SATURATION: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 
 /// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
 pub fn ask_exposure(ev: f64) {
@@ -95,14 +129,85 @@ pub fn ask_exposure(ev: f64) {
     EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
+/// Sets the live color grading preset (0 = off, 1 = neutral, 2 = crisp natural, 3 = cool, 4 = vivid).
+pub fn ask_color_preset(preset: u32) {
+    COLOR_PRESET.store(preset.min(4), Ordering::Relaxed);
+}
+
+/// Sets live additive color temperature (-1.0 cooler .. +1.0 warmer).
+pub fn ask_color_temperature(temp: f64) {
+    let clamped = if temp.is_finite() { (temp as f32).clamp(-1.0, 1.0) } else { 0.0 };
+    COLOR_TEMP.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets live additive color tint (-0.5 magenta .. +0.5 green).
+pub fn ask_color_tint(tint: f64) {
+    let clamped = if tint.is_finite() { (tint as f32).clamp(-0.5, 0.5) } else { 0.0 };
+    COLOR_TINT.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets live contrast multiplier (0.5..=1.5, 1.0 = neutral).
+pub fn ask_color_contrast(contrast: f64) {
+    let clamped = if contrast.is_finite() { (contrast as f32).clamp(0.5, 1.5) } else { 1.0 };
+    COLOR_CONTRAST.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets live saturation multiplier (0.0..=2.0, 1.0 = neutral).
+pub fn ask_color_saturation(saturation: f64) {
+    let clamped = if saturation.is_finite() { (saturation as f32).clamp(0.0, 2.0) } else { 1.0 };
+    COLOR_SATURATION.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Effective color-grade parameters combining the preset with live user offsets:
+/// `(wb_r, wb_g, wb_b, contrast, saturation, active)`.
+fn effective_grade() -> ([f32; 3], f32, f32, bool) {
+    let (pt, pi, pc, ps) = match COLOR_PRESET.load(Ordering::Relaxed) {
+        1 => (-0.35f32, -0.15f32, 1.04f32, 1.05f32), // neutral (removes yellow/green haze)
+        2 => (-0.45f32, -0.18f32, 1.07f32, 1.10f32), // crisp natural
+        3 => (-0.60f32, -0.20f32, 1.06f32, 1.04f32), // cool
+        4 => (-0.30f32, -0.12f32, 1.10f32, 1.22f32), // vivid
+        _ => (0.0f32, 0.0f32, 1.0f32, 1.0f32),
+    };
+    let temp = (pt + f32::from_bits(COLOR_TEMP.load(Ordering::Relaxed))).clamp(-1.0, 1.0);
+    let tint = (pi + f32::from_bits(COLOR_TINT.load(Ordering::Relaxed))).clamp(-0.5, 0.5);
+    let contrast = (pc * f32::from_bits(COLOR_CONTRAST.load(Ordering::Relaxed))).clamp(0.5, 1.6);
+    let saturation = (ps * f32::from_bits(COLOR_SATURATION.load(Ordering::Relaxed))).clamp(0.0, 2.0);
+    let active = temp.abs() > 1e-4
+        || tint.abs() > 1e-4
+        || (contrast - 1.0).abs() > 1e-4
+        || (saturation - 1.0).abs() > 1e-4;
+    if !active {
+        return ([1.0, 1.0, 1.0], 1.0, 1.0, false);
+    }
+    // Linear white-balance gains normalized to unit Rec.709 luminance.
+    let r = (1.0 + 0.14 * temp - 0.08 * tint).max(0.5);
+    let g = (1.0 + 0.04 * temp + 0.24 * tint).max(0.5);
+    let b = (1.0 - 0.38 * temp - 0.08 * tint).max(0.5);
+    let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(1e-4);
+    ([r / luma, g / luma, b / luma], contrast, saturation, true)
+}
+
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Whether a non-zero exposure or color-grading adjustment is currently active.
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    exposure_ev().abs() > 1e-4 || effective_grade().3
+}
+
+/// Status string for the color-grading rows in the F10 settings menu.
+pub fn color_grade_status() -> String {
+    let (wb, contrast, sat, active) = effective_grade();
+    if !active {
+        String::new()
+    } else {
+        format!(
+            "active (RGB {:.2}/{:.2}/{:.2}, contrast {:.2}x, sat {:.2}x)",
+            wb[0], wb[1], wb[2], contrast, sat
+        )
+    }
 }
 
 /// Status string for the F10 settings menu.
@@ -175,7 +280,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 8,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -374,15 +479,32 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let (wb, contrast, saturation, grade_on) = if blend {
+            ([1.0, 1.0, 1.0], 1.0, 1.0, false)
+        } else {
+            effective_grade()
+        };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let mut flags: u32 = if hdr && blend {
             2
         } else if hdr {
             1
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        if grade_on {
+            flags |= 4;
+        }
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            wb[0].to_bits(),
+            wb[1].to_bits(),
+            wb[2].to_bits(),
+            contrast.to_bits(),
+            saturation.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -414,6 +536,98 @@ pub(crate) fn record(
     true
 }
 
+/// Ring of render-target copies used to apply exposure/color grading to the
+/// Streamline HUD-less buffer so real and generated frames match bit-for-bit.
+struct GradedHudless {
+    size: [u32; 2],
+    format: i32,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
+}
+
+static GRADED_HUDLESS: Mutex<Option<GradedHudless>> = Mutex::new(None);
+
+/// Draws `raw_hudless` (assumed in `HUDLESS_REST`, `0xC0`) through the exact
+/// same exposure & color-grading pass into an internal ring texture and returns
+/// that texture in `HUDLESS_REST` for `slfg::before_present`.
+pub(crate) fn grade_hudless(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    raw_hudless: &ID3D12Resource,
+) -> Option<ID3D12Resource> {
+    const RING: usize = 8;
+    let dst = {
+        let mut ring = GRADED_HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_new = ring
+            .as_ref()
+            .is_none_or(|r| r.size != size || r.format != format.0 || r.textures.len() < RING);
+        if needs_new {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut textures = Vec::with_capacity(RING);
+            for _ in 0..RING {
+                let mut res: Option<ID3D12Resource> = None;
+                // SAFETY: plain default-heap 2D render-target texture creation.
+                let ok = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        crate::hudless::HUDLESS_REST,
+                        None,
+                        &mut res,
+                    )
+                };
+                if ok.is_err() {
+                    return None;
+                }
+                textures.push(res?);
+            }
+            *ring = Some(GradedHudless { size, format: format.0, next: 0, textures });
+        }
+        let r = ring.as_mut()?;
+        let slot = r.next % r.textures.len();
+        r.next = r.next.wrapping_add(1);
+        r.textures[slot].clone()
+    };
+    let barrier = |before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(&dst) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: `dst` starts and ends in `HUDLESS_REST`; `raw_hudless` is already in `HUDLESS_REST`.
+    unsafe {
+        list.ResourceBarrier(&[barrier(crate::hudless::HUDLESS_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+    }
+    let ok = record(host, list, &dst, size, format, raw_hudless, format, false);
+    unsafe {
+        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::HUDLESS_REST)]);
+    }
+    ok.then_some(dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +645,25 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn color_grade_neutral_boosts_blue_and_preserves_luma() {
+        ask_color_preset(0);
+        ask_color_temperature(0.0);
+        ask_color_tint(0.0);
+        ask_color_contrast(1.0);
+        ask_color_saturation(1.0);
+        assert!(!effective_grade().3);
+
+        ask_color_preset(1); // neutral
+        let (wb, contrast, sat, active) = effective_grade();
+        assert!(active);
+        assert!(wb[2] > 1.10 && wb[1] < 1.0, "expected blue boost and slight green trim, got {wb:?}");
+        let luma = 0.2126 * wb[0] + 0.7152 * wb[1] + 0.0722 * wb[2];
+        assert!((luma - 1.0).abs() < 1e-4, "white balance must preserve luminance: {luma}");
+        assert!(contrast > 1.0 && sat > 1.0);
+
+        ask_color_preset(0);
     }
 }

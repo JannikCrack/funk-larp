@@ -261,6 +261,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::ColorPreset => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
+        Target::ColorTemperature => text.trim().parse::<f64>().ok().filter(|v| (-1.0..=1.0).contains(v)),
+        Target::ColorTint => text.trim().parse::<f64>().ok().filter(|v| (-0.5..=0.5).contains(v)),
+        Target::ColorContrast => text.trim().parse::<f64>().ok().filter(|v| (0.5..=1.5).contains(v)),
+        Target::ColorSaturation => text.trim().parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v)),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -329,6 +336,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::ColorPreset => larp_gpu::planes::ask_color_preset(value.unwrap_or(0.0) as u32),
+        Target::ColorTemperature => larp_gpu::planes::ask_color_temperature(value.unwrap_or(0.0)),
+        Target::ColorTint => larp_gpu::planes::ask_color_tint(value.unwrap_or(0.0)),
+        Target::ColorContrast => larp_gpu::planes::ask_color_contrast(value.unwrap_or(1.0)),
+        Target::ColorSaturation => larp_gpu::planes::ask_color_saturation(value.unwrap_or(1.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -384,6 +396,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::ColorPreset
+        | Target::ColorTemperature
+        | Target::ColorTint
+        | Target::ColorContrast
+        | Target::ColorSaturation => larp_gpu::planes::color_grade_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -804,6 +821,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorPreset
+            | Target::ColorTemperature
+            | Target::ColorTint
+            | Target::ColorContrast
+            | Target::ColorSaturation
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -850,6 +872,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorPreset
+            | Target::ColorTemperature
+            | Target::ColorTint
+            | Target::ColorContrast
+            | Target::ColorSaturation
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

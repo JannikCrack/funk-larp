@@ -14232,12 +14232,16 @@ impl Host {
         // Under Streamline, consume the HUD-less copy for this frame so
         // `hudless::before_target_draw` tracks presented targets and Streamline
         // can exclude UI elements from interpolation when size matches backbuffer.
-        let streamline_hudless = if streamline {
+        let raw_hudless = if streamline {
             let h = crate::hudless::presented(&shown.texture);
-            if over.is_empty() && whole { h } else { None }
+            let same_size = own == (width, height)
+                && over.is_empty()
+                && crate::planes::aspect_viewport([width, height]).is_none();
+            if same_size { h } else { None }
         } else {
             None
         };
+        let mut streamline_hudless = if whole { raw_hudless.clone() } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -14293,6 +14297,10 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if let Some(ref raw_h) = raw_hudless {
+                        streamline_hudless =
+                            crate::planes::grade_hudless(self, list, [width, height], format, raw_h);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);

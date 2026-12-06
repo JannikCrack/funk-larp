@@ -41,6 +41,16 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// Live color grading preset (`larp_gpu::planes`): 0 off, 1 neutral, 2 crisp natural, 3 cool, 4 vivid.
+    ColorPreset,
+    /// Live additive color temperature (`larp_gpu::planes`): -1.0 cooler to +1.0 warmer.
+    ColorTemperature,
+    /// Live additive color tint (`larp_gpu::planes`): -0.5 magenta to +0.5 green.
+    ColorTint,
+    /// Live contrast multiplier (`larp_gpu::planes`): 0.8 to 1.3.
+    ColorContrast,
+    /// Live saturation multiplier (`larp_gpu::planes`): 0.5 to 1.4.
+    ColorSaturation,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -77,6 +87,11 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::ColorPreset => Some("off"),
+            Target::ColorTemperature => Some("0.0"),
+            Target::ColorTint => Some("0.0"),
+            Target::ColorContrast => Some("1.0"),
+            Target::ColorSaturation => Some("1.0"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -101,6 +116,11 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorPreset
+            | Target::ColorTemperature
+            | Target::ColorTint
+            | Target::ColorContrast
+            | Target::ColorSaturation
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -366,6 +386,108 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "color_preset",
+        page: Page::Picture,
+        label: "Color grade preset",
+        about: "Live color-grading preset on the final frame (neutral cancels the warm yellow/green cast; crisp natural adds subtle contrast and vibrance). Works immediately with Streamline FG.",
+        target: Target::ColorPreset,
+        choices: &[
+            c("off", 0.0),
+            c("neutral", 1.0),
+            c("crisp natural", 2.0),
+            c("cool", 3.0),
+            c("vivid", 4.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_PRESET"),
+    },
+    Setting {
+        key: "color_temperature",
+        page: Page::Picture,
+        label: "Color temperature",
+        about: "Live white-balance temperature offset (-1.0 cooler / removes yellow, +1.0 warmer). Stacks on top of Color grade preset.",
+        target: Target::ColorTemperature,
+        choices: &[
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.35", -0.35),
+            c("-0.25", -0.25),
+            c("-0.15", -0.15),
+            c("0.0", 0.0),
+            c("+0.15", 0.15),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_TEMP"),
+    },
+    Setting {
+        key: "color_tint",
+        page: Page::Picture,
+        label: "Color tint",
+        about: "Live green/magenta tint offset (-0.5 removes olive/green cast, +0.5 greener). Stacks on top of Color grade preset.",
+        target: Target::ColorTint,
+        choices: &[
+            c("-0.5", -0.5),
+            c("-0.35", -0.35),
+            c("-0.25", -0.25),
+            c("-0.15", -0.15),
+            c("-0.08", -0.08),
+            c("0.0", 0.0),
+            c("+0.08", 0.08),
+            c("+0.15", 0.15),
+            c("+0.25", 0.25),
+            c("+0.35", 0.35),
+            c("+0.5", 0.5),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_TINT"),
+    },
+    Setting {
+        key: "color_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "Live mid-grey pivoted contrast multiplier (0.8 softer .. 1.3 punchier). Stacks on top of Color grade preset.",
+        target: Target::ColorContrast,
+        choices: &[
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("0.95", 0.95),
+            c("1.0", 1.0),
+            c("1.05", 1.05),
+            c("1.1", 1.1),
+            c("1.15", 1.15),
+            c("1.2", 1.2),
+            c("1.3", 1.3),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_CONTRAST"),
+    },
+    Setting {
+        key: "color_saturation",
+        page: Page::Picture,
+        label: "Saturation",
+        about: "Live Rec.709 color saturation multiplier (0.5 muted .. 1.4 vivid). Stacks on top of Color grade preset.",
+        target: Target::ColorSaturation,
+        choices: &[
+            c("0.5", 0.5),
+            c("0.75", 0.75),
+            c("0.85", 0.85),
+            c("0.95", 0.95),
+            c("1.0", 1.0),
+            c("1.05", 1.05),
+            c("1.1", 1.1),
+            c("1.15", 1.15),
+            c("1.25", 1.25),
+            c("1.4", 1.4),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_SATURATION"),
     },
     Setting {
         key: "frame_generation",
