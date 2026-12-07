@@ -242,7 +242,8 @@ impl<'a> Lower<'a> {
     /// ([`Lower::memory`]): `self.cur` is where they are.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let vec16 = crate::emit::switches::memory_waterfall();
+        let vec16 = crate::emit::switches::bvh_vec16();
+        let mem_64b_aligned = !matches!(at, NodeAt::Buffer { .. });
         // The second half of a 128-byte node may lie in the next 64 KiB
         // page, which may be in another copy: its own look, made once.
         let mut second = None;
@@ -263,6 +264,31 @@ impl<'a> Lower<'a> {
             };
             let c = self.cur;
             if vec16 && base.is_none() && n == 4 && node_byte.is_multiple_of(16) {
+                let sixteen = self.s.m.i32(16);
+                let mask = self.s.m.i8(0xF);
+                if mem_64b_aligned {
+                    // Memory-backed BVH nodes are always 64-byte aligned (`(pointer >> 3) << 6`),
+                    // so `(low & 0xFFFF)` is always 16-byte aligned without a dynamic check.
+                    let byte = if node_byte != 0 {
+                        let k = self.s.m.i32(node_byte);
+                        self.s.m.bin(c, Bin::Add, start_byte, k)
+                    } else {
+                        start_byte
+                    };
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[handle, byte, undef, mask, sixteen],
+                    );
+                    for k in 0..4 {
+                        let f = self.s.m.extract(c, r, k);
+                        out.push(self.as_int(f));
+                    }
+                    continue;
+                }
                 let k15 = self.s.m.i32(15);
                 let low = self.s.m.bin(c, Bin::And, start_byte, k15);
                 let zero = self.s.m.i32(0);
@@ -280,8 +306,6 @@ impl<'a> Lower<'a> {
                     let k = self.s.m.i32(node_byte);
                     byte = self.s.m.bin(fast, Bin::Add, byte, k);
                 }
-                let sixteen = self.s.m.i32(16);
-                let mask = self.s.m.i8(0xF);
                 let rf = self.s.op(
                     fast,
                     "rawBufferLoad.f32",
@@ -525,7 +549,7 @@ impl<'a> Lower<'a> {
     /// triangle seen edge-on.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (node, id) = if crate::emit::switches::memory_waterfall() {
+        let (node, id) = if crate::emit::switches::bvh_vec16() {
             // Load the entire 64-byte node in four 16-byte loads and pick
             // vertices from registers rather than issuing per-vertex loads.
             let node = self.bvh_node_words(at, None, 0, 16);

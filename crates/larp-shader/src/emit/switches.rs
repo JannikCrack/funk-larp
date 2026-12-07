@@ -102,10 +102,18 @@ pub fn bvh_same_page() -> bool {
 }
 
 /// Coalesce divergent guest global/BVH memory lookups over uniform page slots
-/// via `WaveReadLaneFirst` waterfalling (`LARP_MEMORY_WATERFALL`, default ON).
+/// via `WaveReadLaneFirst` waterfalling (`LARP_MEMORY_WATERFALL`, default OFF
+/// on Wave32/NVIDIA where `NonUniformResourceIndex` is native; `=1` for AMD RDNA).
 pub fn memory_waterfall() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_MEMORY_WATERFALL", true))
+    *ON.get_or_init(|| env_bool("LARP_MEMORY_WATERFALL", false))
+}
+
+/// Issue 16-byte aligned BVH node loads and 4×16B triangle node batches
+/// (`LARP_BVH_VEC16`, default ON, decoupled from `LARP_MEMORY_WATERFALL`).
+pub fn bvh_vec16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool("LARP_BVH_VEC16", true))
 }
 
 /// Lower single-site `s_sendmsg(GS_ALLOC_REQ)` mesh shaders with dynamic

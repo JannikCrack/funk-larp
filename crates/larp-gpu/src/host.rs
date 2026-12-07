@@ -13695,7 +13695,13 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
-            larp_core::allocator::collect();
+            if let Some([avail, _, commit, limit, _]) = pc_memory()
+                && (avail < (4u64 << 30) || limit.saturating_sub(commit) < (6u64 << 30))
+            {
+                larp_core::allocator::collect_force();
+            } else {
+                larp_core::allocator::collect();
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

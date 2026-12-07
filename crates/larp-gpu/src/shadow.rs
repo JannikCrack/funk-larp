@@ -1700,8 +1700,12 @@ pub(crate) fn memory_line() {
     );
     if let Some([avail, total, commit, limit, ours]) = crate::host::pc_memory() {
         const GIB: f64 = (1u64 << 30) as f64;
+        let mi = larp_core::allocator::commit_bytes()
+            .filter(|&b| b >= (256u64 << 20))
+            .map(|b| format!(", mimalloc {:.1} GB", b as f64 / GIB))
+            .unwrap_or_default();
         tracing::info!(
-            "  PC: {:.1} of {:.1} GB RAM available, commit {:.1} of {:.1} GB (this process {:.1} GB)",
+            "  PC: {:.1} of {:.1} GB RAM available, commit {:.1} of {:.1} GB (this process {:.1} GB{mi})",
             avail as f64 / GIB,
             total as f64 / GIB,
             commit as f64 / GIB,
