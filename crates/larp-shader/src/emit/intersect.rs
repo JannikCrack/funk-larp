@@ -122,7 +122,11 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
-        let at = match nodes {
+        enum NodeSource {
+            Buffer { handle: V, byte: V },
+            Memory { slot: V, byte: V, low: V, high: V },
+        }
+        let source = match nodes {
             BvhNodes::Resource => {
                 let src = self
                     .descriptors
@@ -141,7 +145,7 @@ impl<'a> Lower<'a> {
                     Some(shift) => self.shifted(byte, shift),
                     None => byte,
                 };
-                NodeAt::Buffer { handle, byte }
+                NodeSource::Buffer { handle, byte }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -158,9 +162,9 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
+                let (slot, byte) = self.memory_slot(low, high, guard);
+                NodeSource::Memory {
+                    slot,
                     byte,
                     low,
                     high,
@@ -169,46 +173,62 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
-        let head = self.cur;
-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
-        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
-        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s
-            .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
-        self.s
-            .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
-        self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
-        let box_end = self.cur;
-        self.s.m.terminate(box_end, Term::Br(join));
-        self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
-        let triangle_end = self.cur;
-        self.s.m.terminate(triangle_end, Term::Br(join));
-        self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
-        let i32t = self.s.t.i32;
-        let mut results = Vec::with_capacity(4);
-        for k in 0..4 {
-            let phi = self.s.m.phi(join, i32t);
-            self.s.m.set_phi(
-                phi,
-                vec![
-                    (boxes[k], box_end),
-                    (triangle[k], triangle_end),
-                    (other[k], leaf_block),
-                ],
-            );
-            results.push((phi, zero));
-        }
+        let run_node = |l: &mut Self, at: NodeAt| -> [V; 4] {
+            let head = l.cur;
+            let (k4, k6, k7) = (l.s.m.i32(4), l.s.m.i32(6), l.s.m.i32(7));
+            let kind = l.s.m.bin(head, Bin::And, pointer, k7);
+            let pair = l.s.m.bin(head, Bin::And, pointer, k6);
+            let is_box = l.s.m.cmp(head, pred::EQ, pair, k4);
+            let is_triangle = l.s.m.cmp(head, pred::IULT, kind, k4);
+            let (box_block, leaf_block) = (l.s.m.new_block(), l.s.m.new_block());
+            let (triangle_block, join) = (l.s.m.new_block(), l.s.m.new_block());
+            l.s.m
+                .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
+            l.s.m
+                .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
+            l.cur = box_block;
+            let boxes = l.bvh_boxes(at, kind, &ray, sort);
+            let box_end = l.cur;
+            l.s.m.terminate(box_end, Term::Br(join));
+            l.cur = triangle_block;
+            let triangle = l.bvh_triangle(at, kind, &ray);
+            let triangle_end = l.cur;
+            l.s.m.terminate(triangle_end, Term::Br(join));
+            l.cur = join;
+            // Kinds 6 and 7 (an instance, a procedural primitive): not known
+            // what the console returns; the title's programs do not read it.
+            let other = bvh::MISS.map(|f| l.s.m.i32(f.to_bits()));
+            let i32t = l.s.t.i32;
+            let mut out = [zero; 4];
+            for k in 0..4 {
+                let phi = l.s.m.phi(join, i32t);
+                l.s.m.set_phi(
+                    phi,
+                    vec![
+                        (boxes[k], box_end),
+                        (triangle[k], triangle_end),
+                        (other[k], leaf_block),
+                    ],
+                );
+                out[k] = phi;
+            }
+            out
+        };
+        let outs = match source {
+            NodeSource::Buffer { handle, byte } => run_node(self, NodeAt::Buffer { handle, byte }),
+            NodeSource::Memory {
+                slot,
+                byte,
+                low,
+                high,
+            } => {
+                let v = self.memory_waterfall(slot, |l, handle| {
+                    run_node(l, NodeAt::Memory { handle, byte, low, high }).to_vec()
+                });
+                [v[0], v[1], v[2], v[3]]
+            }
+        };
+        let results: Vec<(V, V)> = outs.into_iter().map(|v| (v, zero)).collect();
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
@@ -222,6 +242,7 @@ impl<'a> Lower<'a> {
     /// ([`Lower::memory`]): `self.cur` is where they are.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let vec16 = crate::emit::switches::memory_waterfall();
         // The second half of a 128-byte node may lie in the next 64 KiB
         // page, which may be in another copy: its own look, made once.
         let mut second = None;
@@ -229,7 +250,7 @@ impl<'a> Lower<'a> {
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
             let node_byte = offset + 4 * start;
-            let (handle, mut byte) = match at {
+            let (handle, start_byte) = match at {
                 NodeAt::Buffer { handle, byte } => (handle, byte),
                 NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
                 NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
@@ -241,6 +262,57 @@ impl<'a> Lower<'a> {
                 }),
             };
             let c = self.cur;
+            if vec16 && base.is_none() && n == 4 && node_byte.is_multiple_of(16) {
+                let k15 = self.s.m.i32(15);
+                let low = self.s.m.bin(c, Bin::And, start_byte, k15);
+                let zero = self.s.m.i32(0);
+                let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+                let (fast, slow, join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(c, Term::CondBr(aligned, fast, slow));
+                let k4 = self.s.m.i32(4);
+                let units = self.s.m.bin(fast, Bin::LShr, start_byte, k4);
+                let mut byte = self.s.m.bin(fast, Bin::Shl, units, k4);
+                if node_byte != 0 {
+                    let k = self.s.m.i32(node_byte);
+                    byte = self.s.m.bin(fast, Bin::Add, byte, k);
+                }
+                let sixteen = self.s.m.i32(16);
+                let mask = self.s.m.i8(0xF);
+                let rf = self.s.op(
+                    fast,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[handle, byte, undef, mask, sixteen],
+                );
+                self.s.m.terminate(fast, Term::Br(join));
+                let k = self.s.m.i32(node_byte);
+                let sbyte = self.s.m.bin(slow, Bin::Add, start_byte, k);
+                let rs = self.s.op(
+                    slow,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[handle, sbyte, undef, mask, align],
+                );
+                self.s.m.terminate(slow, Term::Br(join));
+                self.cur = join;
+                let f32t = self.s.t.f32;
+                for k in 0..4 {
+                    let (a, b) = (self.s.m.extract(fast, rf, k), self.s.m.extract(slow, rs, k));
+                    let phi = self.s.m.phi(join, f32t);
+                    self.s.m.set_phi(phi, vec![(a, fast), (b, slow)]);
+                    out.push(self.as_int(phi));
+                }
+                continue;
+            }
+            let mut byte = start_byte;
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
             }
@@ -452,11 +524,19 @@ impl<'a> Lower<'a> {
     /// share an edge cannot miss both. Any NaN misses, and so does a
     /// triangle seen edge-on.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
-        let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (node, id) = if crate::emit::switches::memory_waterfall() {
+            // Load the entire 64-byte node in four 16-byte loads and pick
+            // vertices from registers rather than issuing per-vertex loads.
+            let node = self.bvh_node_words(at, None, 0, 16);
+            let id = node[15];
+            (Some(node), id)
+        } else {
+            (None, self.bvh_node_words(at, None, 60, 1)[0])
+        };
+        let c = self.cur;
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
@@ -482,8 +562,26 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = if let Some(ref node) = node {
+                let picks: Vec<V> = (1..5u32)
+                    .map(|v| {
+                        let kv = self.s.m.i32(v);
+                        self.s.m.cmp(c, pred::EQ, vertex, kv)
+                    })
+                    .collect();
+                (0..3usize)
+                    .map(|a| {
+                        let mut w = node[a];
+                        for (v, &is) in picks.iter().enumerate() {
+                            w = self.s.m.select(c, is, node[3 * (v + 1) + a], w);
+                        }
+                        w
+                    })
+                    .collect()
+            } else {
+                let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
+                self.bvh_node_words(at, Some(byte), 0, 3)
+            };
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {
