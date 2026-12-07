@@ -1751,11 +1751,16 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).copied() == Some(true) => {
+                V::Global(new[g as usize])
+            }
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -1799,13 +1804,17 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // Only live instructions still in `self.blocks` are read again; dead
+        // instructions left in `self.insts` may hold stale function indices
+        // after an earlier `drop_dead()` shrank `self.funcs`.
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, _) = &mut insts[i as usize].op
+                    && let Some(&true) = used.get(*f as usize)
+                {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -2149,6 +2158,47 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn repeated_drop_dead_after_cfg_merge_does_not_oob_on_stale_insts() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_ty);
+        let f_live = m.function("dx.op.liveFn", f_ty, Some(Attr::ReadNone), false);
+        let f_dead_first = m.function("dx.op.deadFirst", f_ty, Some(Attr::ReadNone), false);
+        let arr_ty = m.array(2, i32t);
+        let c0 = m.i32(0);
+        let tbl_init = m.aggregate(arr_ty, &[c0, c0]);
+        let dead_tbl = m.constant_global("dead_tbl_end", tbl_init);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let p = m.element(b0, dead_tbl, c0);
+        let _dead_load = m.load(b0, p);
+        let _dead_last_fn = m.call(b0, f_dead_first, vec![c0]);
+        let kept = m.call(b0, f_live, vec![c0]);
+        let phi_dead = m.phi(b2, i32t);
+        let dead_in_b1 = m.bin(b1, Bin::Add, kept, c0);
+        let cond = m.bool(true);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+        m.terminate(b1, Term::Br(b2));
+        m.set_phi(phi_dead, vec![(dead_in_b1, b1), (c0, b0)]);
+        m.terminate(b2, Term::Ret);
+
+        // First drop_dead removes dead_tbl (last global) and deadFirst (last fn),
+        // leaving stale indices inside `self.insts`; a subsequent CFG merge +
+        // drop_dead must not panic on those stale `self.insts` entries.
+        m.drop_dead();
+        m.optimise(ALL);
+        assert!(m.funcs.iter().any(|f| f.name == "main"));
     }
 
     #[test]
