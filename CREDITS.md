@@ -7,7 +7,7 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 
 ## Upstream Base
 - **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)) — the original Xbox Series compatibility layer on Windows.
-- **larp (Community Enhanced Fork)** ([gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)) — base tree (`v1.2.3`), D3D12.X translation, shader translator, DirectStorage cache, DualSense/SDL3, Streamline/NGX DLSS & FSR integration, and community fixes by all upstream contributors.
+- **LarpCity (`larpcity/larp` v1.2.4)** ([larpcity/larp](https://github.com/larpcity/larp)) — upstream base (`v1.2.4`), D3D12.X translation, lock-free GPU hot paths (`regions`/`bufobj`/`finals`/`heapfeed`/`ownedslab`), tiered WDDM residency, 27% faster Wave32 shader translation (`#2233`), warm manifest & zero-copy pipeline catalog (`#1997`/`#2007`), 1024-pt real-FFT DSP convolution (`#1824`), cache-line coalesced texture detiling (`#1716`), full DualSense touchpad/trigger/lightbar/haptics suite, and all 47+ community stability/input fixes by all upstream contributors.
 
 ## Ported Community Forks & Patches (GPL-3.0-or-later)
 - **larp-dilih (`DropItLikeItsHot` v1.2.3)** ([RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)) — ParkerMcI and contributors:
@@ -29,7 +29,7 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 ## FUNK Custom Engineering
 - Hybrid topology scheduler (`cores = hybrid` / auto-promotion under `cores = fast` for `<14` P-thread Intel hybrid CPUs like Core Ultra 7 265KF / 285K while preserving `BindFast` on 16-P-thread Intel i9 & dual-CCD Ryzen 9 X3D and `Free` on uniform CPUs).
 - Static load-time Zen 2 ISA patcher (`clzero`, `monitorx`/`mwaitx`, SSE4a `insertq` on non-AMD CPUs; automatic no-op on AMD Ryzen).
-- Sub-millisecond hybrid sleep+spin frame pacer (`sleep_precise`), commit-guard recovery hysteresis, `mimalloc` commit purging, Blackwell decoupled BVH 16B loads (`LARP_BVH_VEC16`), opt-in `LARP_REFLEX_SLEEP=0`, startup gameplay hot-set pipeline pre-warmer, quad-variant fallback, `LARP_PIPELINE_DROP_MS`, live F10 color grading presets/sliders with Streamline HUD-less exclusion, and 5x/6x RTX 50-series MFG support.
+- Sub-millisecond hybrid sleep+spin frame pacer (`sleep_precise`) with `frame_rate` pacing floor (`30`/`40`/`60` Hz clamp fixing 40 FPS indoor fast-forward without speeding up cutscenes), `recordside` non-clobbering thread-class preservation under hybrid P-core hints, commit-guard recovery hysteresis, `mimalloc` commit purging, Blackwell decoupled BVH 16B loads (`LARP_BVH_VEC16`), opt-in `LARP_REFLEX_SLEEP=0`, startup gameplay hot-set pipeline pre-warmer, quad-variant fallback, `LARP_PIPELINE_DROP_MS`, live F10 color grading presets/sliders with Streamline HUD-less exclusion, and 5x/6x RTX 50-series MFG support.
 
 ## Third-Party Runtimes (Downloaded Separately via `setup-runtime.cmd`)
 FUNK releases do not bundle unlicensed third-party binaries. `scripts/get-runtime.ps1` downloads official, signature/SHA-256-verified files directly from upstream:

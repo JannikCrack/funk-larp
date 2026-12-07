@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/gamingwithhomie/larp) focused on **flat frame pacing, zero stutter, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
+**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.4`**) focused on **flat frame pacing, zero stutter, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
 
 > **Hardware note:** FUNK was built, tuned, and stress-tested on an **Intel Core Ultra 7 265KF (8 P-cores + 12 E-cores, no HT) + NVIDIA RTX 5070 Ti 16 GB + 32 GB DDR5**.
 > Public releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below!
@@ -13,14 +13,21 @@
 
 ## What's Inside FUNK
 
-FUNK combines our custom pacing/CPU/GPU work with the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
+FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and DualSense PRs) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
 
 ### Frame Pacing & Stutter Elimination
-- **Sub-ms hybrid frame pacer (`sleep_precise`)**: eliminates Windows timer-overshoot sawtooth (`28 ↔ 56 ms` swings).
-- **Standing buffer copy slabs + buffer ahead** (`LARP_COPY_SLABS`, `LARP_ONE_MAKER`, `LARP_BUFFER_AHEAD` from `cnf-extras` / `larp-dilih 1.2.3`): small per-frame D3D12 buffer copies come from standing heaps and prepare ahead of draws.
-- **Render/recording thread priority + Windows boost + FTZ/DAZ denormal flush** (`LARP_RECORD_SIDE`, `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush` from `GIMZZY v3` / `larp-dilih 1.2.3`): dramatically cuts `>50 ms` spikes and stops long-session audio/CPU drift.
+- **Sub-ms hybrid frame pacer (`sleep_precise`) + 40 FPS indoor speed fix**: eliminates Windows timer-overshoot sawtooth (`28 ↔ 56 ms` swings) and clamps the frame pacer floor to the title's `frame_rate` setting (`30` / `40` / `60`) so 40 FPS mode never fast-forwards 1.5× in light indoor scenes (while preserving 30 FPS cutscenes).
+- **Standing buffer copy slabs + shared owned-buffer heaps + buffer ahead** (`LARP_COPY_SLABS`, `LARP_ONE_MAKER`, `LARP_BUFFER_AHEAD` + upstream `ownedslab` `#1717`): small per-frame D3D12 buffer copies come from standing heaps and prepare ahead of draws.
+- **Lock-free GPU hot paths & VRAM stability** (LarpCity `v1.2.4`): seqlock fast paths in `regions`/`bufobj`/`finals`, coalesced copy-queue feeds, tiered WDDM residency priorities to prevent VRAM eviction stalls, atomic-free indirect clamp shader, and immediate copy-fence signaling to overlap upload with prep.
+- **27% faster Wave32 shader translation + warm manifest startup** (LarpCity `v1.2.4`): bit-exact translator speedup (`#2233`), zero-copy pipeline catalog parsing (`#1997`), warm manifest (`#2007`), and opt-in `LARP_KEEP_WORLD_LOAD` / `LARP_QUAD_PREWARM`.
+- **Render/recording thread priority + Windows boost + FTZ/DAZ denormal flush** (`LARP_RECORD_SIDE`, `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush` from `GIMZZY v3` / `larp-dilih 1.2.3`): dramatically cuts `>50 ms` spikes and stops long-session audio/CPU drift (with `v1.1.0` non-clobbering fix so hybrid P-core hints never overwrite `main`/`render`/`submit` classes).
 - **Opt-in `reflex_sleep = off` (`LARP_REFLEX_SLEEP=0`)**: keeps Streamline DLSS Frame Generation + PCL markers active while eliminating pre-tick CPU bubbles.
 - **Hot-set pipeline pre-warmer + quad-variant fallback + `pipeline_wait_ms=8` / `pipeline_drop_ms=500`**: turns brand-new mid-drive shader compiles into brief pop-in instead of multi-second freezes.
+
+### Controllers, Input & Stability (LarpCity `v1.2.4`)
+- **Full PS5 DualSense suite**: capacitive touchpad support, touchpad → View mapping, live F10 adaptive trigger intensity (Strong/Medium/Weak/Off), and live F10 light bar & USB haptics controls.
+- **Input & settings resilience**: F10 close never wedges input on stick drift/held keys, multi-key movement binds in `controls.ini`, UTF-16/ANSI `settings.ini` never wipes, and Italian translation added.
+- **Crash & hang fixes**: global atom table frame-1 hang, panic-safe `LoaderLock`, `XAsyncGetStatus` race, `VIEW_FINISH_GUARD` infinite-loop guard, duplicate migrated save slot fix, and Opus flush audio fix.
 
 ### CPU & Memory Stability
 - **Smart CPU topology placement (`cores = fast` auto-detect)**:
@@ -41,7 +48,9 @@ FUNK combines our custom pacing/CPU/GPU work with the measured winners of **`lar
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `funk-larp-v1.0.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
+1. **Unzip** `funk-larp-v1.1.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
+   - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
+   - *First-launch note:* upgrading to `v1.1.0` (LarpCity `v1.2.4` base) does a **one-time shader cache rebuild** (~27% faster than before on NVIDIA).
 2. **Download official runtime DLLs:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub).
    - *Optional for RTX 40/50 Streamline MFG:* if you want NVIDIA Streamline Frame Generation (`fg_backend = streamline`), copy NVIDIA's `streamline\` folder (`sl.interposer.dll` + plugins) into `bin\streamline\`. Otherwise FUNK automatically uses built-in NGX DLSS Frame Generation!
 3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`**). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.

@@ -2,5 +2,5 @@
 /target-portable
 /dist
 /claude-bundle
-/release-upload
+/release-upload*
 **/*.rs.bk
