@@ -1009,6 +1009,15 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // Sync the title's effective frame-rate limit (`0x660`: 30, 40, or 60) into
+    // the frame pacer floor so 40 fps mode (where the title's game clock steps
+    // at 1/40 s while SetFrameInterval stays at 60 Hz) never fast-forwards in
+    // light indoor scenes.
+    // SAFETY: `block` is the caller's valid `BLOCK_SIZE` settings block.
+    let effective_fps = unsafe { read(block, 0x660, Kind::U32) as u32 };
+    if matches!(effective_fps, 30 | 40 | 60) {
+        larp_gpu::frame::set_rate_floor(effective_fps);
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1110,6 +1119,12 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
+    if changed & 1 != 0 {
+        let effective_fps = unsafe { read(block, 0x660, Kind::U32) as u32 };
+        if matches!(effective_fps, 30 | 40 | 60) {
+            larp_gpu::frame::set_rate_floor(effective_fps);
+        }
+    }
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),

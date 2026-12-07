@@ -746,6 +746,16 @@ pub(super) fn register(thread: *mut c_void, class: Class, detail: usize, creatio
     if id == 0 {
         return;
     }
+    // Critical title threads (main, render, submit) also invoke `frame_thread`
+    // via `hint_hot_title_thread` to receive hybrid P-core ideal-processor
+    // hints. Never let a `LayerUnknown` registration clobber a thread that is
+    // already classified (e.g. `Main`, `Render`, `Submit`, `Recorder`).
+    if class == Class::LayerUnknown {
+        let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if threads.as_ref().and_then(|m| m.get(&id)).is_some_and(|k| !k.class.unrecognised()) {
+            return;
+        }
+    }
     let duplicate = host!("kernel32.dll", "DuplicateHandle": extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void, u32, i32, u32) -> i32);
     let mut handle: *mut c_void = std::ptr::null_mut();
     if duplicate(process(), thread, process(), &mut handle, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {

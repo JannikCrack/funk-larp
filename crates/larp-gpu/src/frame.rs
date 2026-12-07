@@ -27,6 +27,9 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 struct Clock {
     start: Instant,
+    /// Interval the title passed to `set_interval` (before [`RATE_FLOOR_US`]).
+    asked_interval: Duration,
+    /// Effective interval (`asked_interval.max(rate_floor)`).
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
@@ -34,6 +37,73 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Minimum frame interval in microseconds enforced from the title's `frame_rate`
+/// setting (`0x660`: 30 -> 33_333 µs, 40 -> 25_000 µs, 60 -> 16_667 µs; 0 = unset).
+///
+/// The title sets its minimum game-clock step from `video.frameRateLimit`, but in
+/// 40 fps mode (or after a live F10 toggle) can still call `SetFrameInterval(16667)`
+/// (60 Hz), causing indoors/light scenes running at 55-60 fps to fast-forward 1.5x.
+/// Enforcing `interval = asked.max(floor)` keeps game speed locked at 1.0x without
+/// speeding up 30 fps cutscenes when `frame_rate = 60`.
+static RATE_FLOOR_US: AtomicU64 = AtomicU64::new(0);
+
+fn rate_floor_us_for_fps(fps: u32) -> u64 {
+    match fps {
+        0 => 0,
+        30 => 33_333,
+        40 => 25_000,
+        60 => 16_667,
+        n => 1_000_000 / u64::from(n),
+    }
+}
+
+fn effective_interval(asked: Duration, floor_us: u64) -> Duration {
+    if floor_us == 0 {
+        asked
+    } else {
+        asked.max(Duration::from_micros(floor_us))
+    }
+}
+
+/// Enforces a minimum frame-pacing interval matching the title's `frame_rate`
+/// setting (`30`, `40`, `60`, or `0` to clear). Re-anchors an active clock
+/// immediately so live F10 rate switches take effect without tick drift.
+pub fn set_rate_floor(fps: u32) {
+    let floor_us = rate_floor_us_for_fps(fps);
+    let prev = RATE_FLOOR_US.swap(floor_us, Ordering::Relaxed);
+    if prev == floor_us {
+        return;
+    }
+    let mut guard = clock();
+    if let Some(c) = guard.as_mut() {
+        let interval = effective_interval(c.asked_interval, floor_us);
+        if interval != c.interval {
+            let first = LAST
+                .iter()
+                .map(|t| t.load(Ordering::Relaxed))
+                .max()
+                .unwrap_or(0);
+            *c = Clock {
+                start: Instant::now(),
+                asked_interval: c.asked_interval,
+                interval,
+                first,
+            };
+            tracing::info!(
+                fps,
+                asked = ?c.asked_interval,
+                ?interval,
+                "frame interval: updated pacing floor from title frame_rate setting"
+            );
+        }
+    } else if floor_us > 0 {
+        tracing::info!(
+            fps,
+            floor_us,
+            "frame interval: armed pacing floor from title frame_rate setting"
+        );
+    }
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,11 +119,21 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked_interval = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let floor_us = RATE_FLOOR_US.load(Ordering::Relaxed);
+    let interval = effective_interval(asked_interval, floor_us);
+    if interval != asked_interval {
+        tracing::info!(
+            asked = ?asked_interval,
+            ?interval,
+            "frame interval: asked by the title (clamped to frame_rate floor)"
+        );
+    } else {
+        tracing::info!(?interval, "frame interval: asked by the title");
+    }
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -62,6 +142,7 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
+        asked_interval,
         interval,
         first,
     });
@@ -97,10 +178,14 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        let floor_us = RATE_FLOOR_US.load(Ordering::Relaxed);
+        Clock {
+            start: Instant::now(),
+            asked_interval: SIXTIETH,
+            interval: effective_interval(SIXTIETH, floor_us),
+            first: 0,
+        }
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
@@ -237,5 +322,23 @@ mod tests {
         let t1 = Instant::now();
         sleep_precise(target);
         assert!(t1.elapsed() >= target);
+    }
+
+    #[test]
+    fn rate_floor_clamps_60hz_title_interval_for_40_and_30_fps_without_speeding_up_cutscenes() {
+        let sixty = Duration::from_micros(16_667);
+        let forty = Duration::from_micros(25_000);
+        let thirty = Duration::from_micros(33_333);
+
+        // 40 fps setting with 60 Hz SetFrameInterval (the indoor 1.5x fast-forward bug) -> clamped to 25 ms.
+        assert_eq!(effective_interval(sixty, rate_floor_us_for_fps(40)), forty);
+        // 30 fps setting with 60 Hz SetFrameInterval -> clamped to 33.333 ms.
+        assert_eq!(effective_interval(sixty, rate_floor_us_for_fps(30)), thirty);
+        // 60 fps setting with 60 Hz SetFrameInterval -> stays 16.667 ms.
+        assert_eq!(effective_interval(sixty, rate_floor_us_for_fps(60)), sixty);
+        // 60 fps setting during a 30 fps cutscene -> never speeds up the cutscene!
+        assert_eq!(effective_interval(thirty, rate_floor_us_for_fps(60)), thirty);
+        // Unset floor -> passes asked interval through unchanged.
+        assert_eq!(effective_interval(sixty, rate_floor_us_for_fps(0)), sixty);
     }
 }
