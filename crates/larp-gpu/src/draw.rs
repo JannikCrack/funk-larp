@@ -2048,8 +2048,9 @@ impl Sent {
         }
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// Sets the constants `values`, updating only the contiguous changed
+    /// subrange when the previous binding already holds constants of the same
+    /// root parameter.
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
@@ -2057,24 +2058,45 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
-            add(N::RootConstantsSame, 1);
+        let (lo, len) = if had.kind == Arg::Constants as u8 {
+            match dirty_constant_range(&had.words, values) {
+                Some(range) => range,
+                None => {
+                    add(N::RootConstantsSame, 1);
+                    return;
+                }
+            }
+        } else {
+            (0, values.len())
+        };
+        had.kind = Arg::Constants as u8;
+        had.words.resize(values.len(), 0);
+        if len == 0 {
             return;
         }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        had.words[lo..lo + len].copy_from_slice(&values[lo..lo + len]);
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let (l, count, offset) = (&list.list, len as u32, lo as u32);
+        // SAFETY: `lo..lo + len` lies within `values` and covers the changed dwords.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, values[lo..].as_ptr().cast(), offset);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, values[lo..].as_ptr().cast(), offset);
             }
         }
     }
+}
+
+/// Contiguous changed dword subrange `(offset, len)` when replacing `prev` with
+/// `next`; `None` if both slices match element-for-element.
+fn dirty_constant_range(prev: &[u32], next: &[u32]) -> Option<(usize, usize)> {
+    if prev.len() != next.len() {
+        return Some((0, next.len()));
+    }
+    let lo = prev.iter().zip(next).position(|(a, b)| a != b)?;
+    let hi = prev.iter().zip(next).rposition(|(a, b)| a != b)?;
+    Some((lo, hi - lo + 1))
 }
 
 macro_rules! once {
@@ -7468,5 +7490,15 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn dirty_constant_range_uploads_only_changed_subrange() {
+        assert_eq!(dirty_constant_range(&[1, 2, 3, 4], &[1, 2, 3, 4]), None);
+        assert_eq!(dirty_constant_range(&[1, 2, 3, 4], &[1, 9, 8, 4]), Some((1, 2)));
+        assert_eq!(dirty_constant_range(&[1, 2, 3, 4], &[9, 2, 3, 4]), Some((0, 1)));
+        assert_eq!(dirty_constant_range(&[1, 2, 3, 4], &[1, 2, 3, 9]), Some((3, 1)));
+        assert_eq!(dirty_constant_range(&[1, 2], &[1, 2, 3]), Some((0, 3)));
+        assert_eq!(dirty_constant_range(&[], &[]), None);
     }
 }
