@@ -96,12 +96,18 @@ fn assert_same_page_path(dump: &str, check_load: bool) {
         "expected one x4 page-fit branch\n{dump}"
     );
 
-    let mut pending = vec![("0", false, Counts::default(), 0)];
+    let mut pending: Vec<(&str, bool, Counts, HashMap<&str, bool>, HashSet<&str>)> =
+        vec![("0", false, Counts::default(), HashMap::new(), HashSet::new())];
     let mut observed = false;
-    while let Some((label, mut in_page, mut counts, depth)) = pending.pop() {
-        assert!(depth < blocks.len(), "expected an acyclic synthetic shader");
+    while let Some((label, mut in_page, mut counts, mut assumed, mut visited)) = pending.pop() {
+        if !visited.insert(label) {
+            continue;
+        }
         let (terminator, body) = blocks[label].split_last().expect("nonempty block");
         for line in body {
+            if let Some((result, _)) = line.split_once(" = ") {
+                assumed.remove(result);
+            }
             if let Some(args) = call_arguments(line, "rawBufferLoad") {
                 if heap_handles.contains(handle(args[1])) {
                     if check_load {
@@ -121,16 +127,29 @@ fn assert_same_page_path(dump: &str, check_load: bool) {
             }
         }
         if let Some(target) = terminator.strip_prefix("br label %") {
-            pending.push((target, in_page, counts, depth + 1));
+            pending.push((target, in_page, counts, assumed, visited));
         } else if let Some(branch) = terminator.strip_prefix("br i1 ") {
             let (condition, targets) = branch.split_once(", label %").expect("conditional branch");
             let (yes, no) = targets.split_once(", label %").expect("false edge");
             if page_fits.contains(condition) {
                 in_page = true;
+                let mut yes_assumed = assumed;
+                yes_assumed.insert(condition, true);
+                pending.push((yes, in_page, counts, yes_assumed, visited));
             } else {
-                pending.push((no, in_page, counts.clone(), depth + 1));
+                match assumed.get(condition).copied() {
+                    Some(true) => pending.push((yes, in_page, counts, assumed, visited)),
+                    Some(false) => pending.push((no, in_page, counts, assumed, visited)),
+                    None => {
+                        let mut no_assumed = assumed.clone();
+                        no_assumed.insert(condition, false);
+                        pending.push((no, in_page, counts.clone(), no_assumed, visited.clone()));
+                        let mut yes_assumed = assumed;
+                        yes_assumed.insert(condition, true);
+                        pending.push((yes, in_page, counts, yes_assumed, visited));
+                    }
+                }
             }
-            pending.push((yes, in_page, counts, depth + 1));
         } else {
             assert_eq!(*terminator, "ret void");
             if in_page {
