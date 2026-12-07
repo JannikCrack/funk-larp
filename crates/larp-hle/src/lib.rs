@@ -34,6 +34,7 @@ mod host;
 pub mod hookguard;
 pub mod mousehook;
 pub mod modules;
+pub mod inputnames;
 mod registry;
 pub mod rainrange;
 /// `LARP_RECSET_GUARD=report|1` (cnf-extras): the record-set 16-bit overflow guard.

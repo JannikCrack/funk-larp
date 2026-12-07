@@ -142,6 +142,8 @@ pub(crate) struct Shadow {
     /// `LARP_COPY_SLABS`: a small committed card copy a card slab would
     /// serve, counted alive (`crate::copyslab::card_made`).
     card_small: bool,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    owned_slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2011,6 +2013,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             card_small: false,
+            owned_slab: None,
         }
     }
 
@@ -2046,7 +2049,9 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
@@ -2059,6 +2064,7 @@ impl Shadow {
         let counting = crate::copyslab::card_counting();
         let mut card_made = None;
         let mut slab = None;
+        let mut owned_slab = None;
         let buffer = match pooled {
             Some(buffer) => {
                 if counting {
@@ -2074,10 +2080,25 @@ impl Shadow {
                     buffer
                 }
                 None => {
-                    let at = counting.then(std::time::Instant::now);
-                    let buffer = host()?.owned_title_buffer(size, None)?;
-                    card_made = at.map(|at| at.elapsed().as_nanos() as u64);
-                    buffer
+                    // Else placed with other copies (`crate::ownedslab`), zeroed as a
+                    // committed buffer is.
+                    let placed_buf = (|| {
+                        let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                        let buffer = host()?
+                            .owned_title_buffer(size, Some((&heap, offset)))
+                            .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                        owned_slab = Some(placed);
+                        Some(buffer)
+                    })();
+                    match placed_buf {
+                        Some(buffer) => buffer,
+                        None => {
+                            let at = counting.then(std::time::Instant::now);
+                            let buffer = host()?.owned_title_buffer(size, None)?;
+                            card_made = at.map(|at| at.elapsed().as_nanos() as u64);
+                            buffer
+                        }
+                    }
                 }
             },
         };
@@ -2089,6 +2110,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.owned_slab = owned_slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         if let Some(ns) = card_made {
             if window {

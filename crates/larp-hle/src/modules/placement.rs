@@ -332,24 +332,28 @@ fn nth_set_bit(mask: usize, n: u64) -> Option<u32> {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("hybrid") => Mode::Hybrid,
-            Ok("fast-strict") => Mode::FastStrict,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!(
-                    "thread placement: LARP_CORES={other} is none of fast, hybrid, fast-strict, title and free; fast is used"
-                );
-                Mode::Fast
-            }
-        };
+        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
         mode
     })
+}
+
+/// `LARP_CORES` (`fast`, `hybrid`, `fast-strict`, `title` or `free`), as
+/// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    match larp_core::switch::word_in(
+        "LARP_CORES",
+        value,
+        &["fast", "hybrid", "fast-strict", "title", "free"],
+    ) {
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        Some("hybrid") => Mode::Hybrid,
+        Some("fast-strict") => Mode::FastStrict,
+        _ => Mode::Fast,
+    }
 }
 
 /// Reads the mode and topology plan, and registers placement callbacks for the
@@ -1166,6 +1170,28 @@ mod tests {
 #[cfg(test)]
 mod topology_tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cores_mode_reads_each_word_whatever_its_case() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        assert_eq!(parse_mode(None), Mode::Fast, "unset");
+        assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("hybrid"), Mode::Hybrid);
+        assert_eq!(mode("fast-strict"), Mode::FastStrict);
+        assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("free"), Mode::Free);
+        assert_eq!(mode("FREE"), Mode::Free);
+        assert_eq!(mode(" Title\r"), Mode::Title);
+    }
+
+    #[test]
+    fn cores_mode_reads_empty_and_other_values_as_fast() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        for value in ["", " ", "fre", "freely", "1"] {
+            assert_eq!(mode(value), Mode::Fast, "{value:?}");
+        }
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
