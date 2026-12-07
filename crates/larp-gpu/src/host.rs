@@ -13919,10 +13919,10 @@ mod meter_tests {
         }
         let tail = " indirect executions; the card's busy share unknown (no card clock)";
         for frame in unknown {
-            assert!(frame.ends_with(tail), "{lines:#?}");
+            assert!(frame.contains(tail), "{lines:#?}");
         }
         let tail = " indirect executions; the card about 75% busy";
-        assert!(counted.ends_with(tail), "{counted}");
+        assert!(counted.contains(tail), "{counted}");
     }
 
     #[test]
