@@ -949,7 +949,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-<<<<<<< HEAD
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -962,45 +961,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // back to the already-compiled `base` pipeline while workers compile
                 // this variant in the background. Spend 0 ms of the frame's wait
                 // budget so normal pipelines keep the full budget.
-=======
-        let dropped_once = p.dropped_once.load(Ordering::Relaxed);
-        if !p.lasting()
-            && dropped_once
-            && pipeline_wait_budget().is_some()
-            && drop_window_open(p.dropped_at_ms.load(Ordering::Relaxed), now_ms(), pipeline_drop_window())
-        {
-            // Inside the drop window (`LARP_PIPELINE_DROP_MS`): a worker is
-            // making it (asked for at the front of the queue above); this
-            // draw is dropped without waiting, so a multi-second compile
-            // shows as a late object instead of a frozen frame. Past the
-            // window the next ask waits in full (below), as before.
-            WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
-        } else if !p.lasting()
-            && !dropped_once
-            && let Some(budget) = pipeline_wait_budget()
-        {
-            wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever
-                // (unless the drop window, above, is still open).
-                p.dropped_at_ms.store(now_ms(), Ordering::Relaxed);
-                p.dropped_once.store(true, Ordering::Relaxed);
-                WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
->>>>>>> b5352f2 (pipeline/make: opt-in drop window so slow first-time compiles pop in late instead of freezing)
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
+                    // one-time draw can only be lost once, never forever
+                    // (unless the drop window, below, is still open).
+                    p.dropped_at_ms.store(now_ms(), Ordering::Relaxed);
                     p.dropped_once.store(true, Ordering::Relaxed);
+                    WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
                 }
             }
             BudgetedWait::DefaultPath => {
-                if waits_for_all() {
+                if !p.lasting()
+                    && p.dropped_once.load(Ordering::Relaxed)
+                    && pipeline_wait_budget().is_some()
+                    && drop_window_open(
+                        p.dropped_at_ms.load(Ordering::Relaxed),
+                        now_ms(),
+                        pipeline_drop_window(),
+                    )
+                {
+                    // Inside the drop window (`LARP_PIPELINE_DROP_MS`): a worker is
+                    // making it; skip without waiting so a slow compile shows as a
+                    // late object instead of a frozen frame.
+                    WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
+                } else if waits_for_all() {
                     wait_for(p, frame);
                 } else {
                     wait(p, frame);
@@ -2677,7 +2665,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
@@ -2769,7 +2756,9 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
-=======
+    }
+
+    #[test]
     fn drop_window_only_opens_after_a_first_drop_and_closes_on_time() {
         let w = Some(Duration::from_millis(1000));
         // No window configured: upstream drop-once behaviour.
@@ -2783,7 +2772,6 @@ mod leave_out_tests {
         assert!(!drop_window_open(500, 1500, w));
         assert!(!drop_window_open(500, 9000, w));
         assert!(now_ms() >= 1);
->>>>>>> b5352f2 (pipeline/make: opt-in drop window so slow first-time compiles pop in late instead of freezing)
     }
 
     #[test]
