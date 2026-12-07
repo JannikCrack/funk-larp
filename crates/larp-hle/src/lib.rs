@@ -42,6 +42,7 @@ pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod spatial_fallback;
 /// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
 pub mod stallfeed;
 pub mod vehicle;
