@@ -82,7 +82,7 @@ shadow_soft_shadows = low
 Anyone can inspect the code and compile FUNK from scratch (Rust 1.94+ / MSVC toolchain):
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/funkyraptorzz/funk-larp.git
 cd funk-larp
 # Portable build (works on any AVX2 Intel/AMD CPU):
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
