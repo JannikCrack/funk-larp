@@ -20,7 +20,7 @@ FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and D
 - **Standing buffer copy slabs + shared owned-buffer heaps + buffer ahead** (`LARP_COPY_SLABS`, `LARP_ONE_MAKER`, `LARP_BUFFER_AHEAD` + upstream `ownedslab` `#1717`): small per-frame D3D12 buffer copies come from standing heaps and prepare ahead of draws.
 - **Lock-free GPU hot paths & VRAM stability** (LarpCity `v1.2.4`): seqlock fast paths in `regions`/`bufobj`/`finals`, coalesced copy-queue feeds, tiered WDDM residency priorities to prevent VRAM eviction stalls, atomic-free indirect clamp shader, and immediate copy-fence signaling to overlap upload with prep.
 - **27% faster Wave32 shader translation + warm manifest startup** (LarpCity `v1.2.4`): bit-exact translator speedup (`#2233`), zero-copy pipeline catalog parsing (`#1997`), warm manifest (`#2007`), and opt-in `LARP_KEEP_WORLD_LOAD` / `LARP_QUAD_PREWARM`.
-- **Render/recording thread priority + Windows boost + FTZ/DAZ denormal flush** (`LARP_RECORD_SIDE`, `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush` from `GIMZZY v3` / `larp-dilih 1.2.3`): dramatically cuts `>50 ms` spikes and stops long-session audio/CPU drift (with `v1.1.0` non-clobbering fix so hybrid P-core hints never overwrite `main`/`render`/`submit` classes).
+- **Render/recording thread priority + Windows boost + FTZ/DAZ denormal flush** (`LARP_RECORD_SIDE`, `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush` from `GIMZZY v3` / `larp-dilih 1.2.3`): dramatically cuts `>50 ms` spikes and stops long-session audio/CPU drift (fixed `kernel::SetThreadPriority` shadowing + non-clobbering hybrid P-core hints so `render` and all 8 `recording` threads actually hold priority **12**).
 - **Opt-in `reflex_sleep = off` (`LARP_REFLEX_SLEEP=0`)**: keeps Streamline DLSS Frame Generation + PCL markers active while eliminating pre-tick CPU bubbles.
 - **Hot-set pipeline pre-warmer + quad-variant fallback + `pipeline_wait_ms=8` / `pipeline_drop_ms=500`**: turns brand-new mid-drive shader compiles into brief pop-in instead of multi-second freezes.
 
@@ -42,18 +42,20 @@ FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and D
 - **Blackwell / NVIDIA shader tuning**: `LARP_BVH_VEC16` (16B BVH loads decoupled from AMD waterfall loops), `LARP_NV_FAST_FLOAT`, `LARP_MEMORY_FAST_FAULT`, `LARP_BVH_SAME_PAGE`, `LARP_MESH_DYNAMIC_COUNTS`, `LARP_OPT_CFG_MERGE`.
 - **DLSS NaN/Inf guard** (`ZerefDragnee1l`): prevents pink/white blob glitches.
 - **Zero-recompile screen-effect toggles** (vignette, aim vignette, dark edges, DoF) + live F10 color grading + RTX 50-series 2×–6× MFG & Streamline HUD-less exclusion.
-- **Opt-in GPU switches** in `options.ini`: `rt_struct_cache`, `f16_native`, `interp_high_half`.
+- **GPU ray-tracing build optimizations (`v1.2.0`)**: `rt_fast_build = dynamic` (`PREFER_FAST_BUILD` on per-frame TLAS & updatable dynamic BLAS while keeping static world BLAS on `PREFER_FAST_TRACE`), `rt_struct_cache = on` (caches static rehydrated BLASes with automatic VRAM-pressure eviction), and scoped per-resource UAV barriers (eliminating ~47 full-GPU NULL-UAV drains/frame).
+- **Opt-in Native Ultrawide Support (`v1.2.0`)**: native `2560x1080` (21:9), `3440x1440` (21:9), `3840x1600` (21:9), and `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
+- **Opt-in shader switches** in `options.ini`: `f16_native`, `interp_high_half`.
 
 ---
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `funk-larp-v1.1.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
+1. **Unzip** `funk-larp-v1.2.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
    - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
-   - *First-launch note:* upgrading to `v1.1.0` (LarpCity `v1.2.4` base) does a **one-time shader cache rebuild** (~27% faster than before on NVIDIA).
+   - *Upgrading from `v1.0.0` / `v1.1.0`:* **replace your entire `bin\shader-replace\` folder** (v1.2.0 includes all 86 `.dxil` + 64 `.views` + 5 `.interface` files, fixing indoor reflective floor glitches and unlocking full host RT!). Your saves carry over automatically.
 2. **Download official runtime DLLs:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub).
    - *Optional for RTX 40/50 Streamline MFG:* if you want NVIDIA Streamline Frame Generation (`fg_backend = streamline`), copy NVIDIA's `streamline\` folder (`sl.interposer.dll` + plugins) into `bin\streamline\`. Otherwise FUNK automatically uses built-in NGX DLSS Frame Generation!
-3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`**). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
+3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
    - **Intel i9 (12900K/13900K/14900K) & AMD Ryzen users:** you can use the same `play-1440p.cmd` / `play-1080p.cmd` — `cores = fast` auto-detects your CPU! Dedicated **`play-i9-ryzen.cmd`** and **`play-hybrid-ultra.cmd`** launchers are also included if you want to override placement explicitly.
 
 ---

@@ -471,8 +471,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0")
     });
     let priority = if as_set { priority } else { title_priority(priority) };
-    // SAFETY: forwarding the title's thread handle to the host API.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    // Delegate through `placement::SetThreadPriority` so `LARP_RECORD_SIDE=1`
+    // intercepts the title's priority calls and holds render/recording threads
+    // at job-pool priority instead of letting `kernel` shadow `placement`.
+    super::placement::SetThreadPriority(thread, priority)
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;

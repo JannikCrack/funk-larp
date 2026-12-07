@@ -14172,6 +14172,8 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            #[cfg(not(feature = "diagnostics"))]
+            crate::rt::profile_report(self.line_frames as f64);
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();

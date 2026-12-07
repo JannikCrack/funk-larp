@@ -2702,6 +2702,65 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
+/// Opt-in `LARP_RT_FAST_BUILD=off|tlas|dynamic|all` (default `off`):
+/// replaces `PREFER_FAST_TRACE` (0x4) with `PREFER_FAST_BUILD` (0x8) on
+/// per-frame ray-tracing acceleration structure builds. Applied identically in
+/// `prebuild`, `size_job`, and `record_jobs` through [`host_inputs`] so D3D12
+/// result/scratch sizes and update flags always match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastBuildMode {
+    Off,
+    Tlas,
+    Dynamic,
+    All,
+}
+
+fn parse_fast_build_mode(value: Option<&str>) -> FastBuildMode {
+    match value.map(str::trim).unwrap_or("") {
+        "" | "0" | "off" | "false" => FastBuildMode::Off,
+        "tlas" => FastBuildMode::Tlas,
+        "1" | "on" | "dynamic" => FastBuildMode::Dynamic,
+        "all" => FastBuildMode::All,
+        other => {
+            tracing::warn!("LARP_RT_FAST_BUILD={other} is none of off, tlas, dynamic, all; off");
+            FastBuildMode::Off
+        }
+    }
+}
+
+fn fast_build_mode() -> FastBuildMode {
+    static MODE: OnceLock<FastBuildMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_fast_build_mode(std::env::var("LARP_RT_FAST_BUILD").ok().as_deref());
+        if mode != FastBuildMode::Off {
+            tracing::info!(?mode, "host ray tracing: LARP_RT_FAST_BUILD active");
+        }
+        mode
+    })
+}
+
+fn adjust_build_flags(mode: FastBuildMode, top: bool, flags: u32) -> u32 {
+    const ALLOW_UPDATE: u32 = 0x01;
+    const PREFER_FAST_TRACE: u32 = 0x04;
+    const PREFER_FAST_BUILD: u32 = 0x08;
+    const PERFORM_UPDATE: u32 = 0x20;
+    let apply = match mode {
+        FastBuildMode::Off => false,
+        FastBuildMode::Tlas => top,
+        FastBuildMode::Dynamic => top || (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) != 0,
+        FastBuildMode::All => true,
+    };
+    if apply {
+        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else {
+        flags
+    }
+}
+
+/// Bitmasks of build flags observed by kind `[TLAS, BLAS build/update, BLAS rehydrate]`
+/// for release-build `LARP_CARD_TIMES` telemetry.
+static SEEN_FLAGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
     top: bool,
@@ -2710,6 +2769,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = adjust_build_flags(fast_build_mode(), top, flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3257,6 +3317,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // Unique destination acceleration-structure resources written in this batch,
+    // used for scoped post-build UAV barriers instead of a full-GPU NULL drain.
+    let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut batch_has_top = false;
+    let mut batch_has_update = false;
+    let mut batch_has_full_blas = false;
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3353,6 +3419,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            {
+                use windows::core::Interface;
+                let raw = resource.as_raw();
+                if !dest_resources.iter().any(|r| r.as_raw() == raw) {
+                    dest_resources.push(resource.clone());
+                }
+            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3441,10 +3514,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 at,
             ));
             let counter = match (rehydrate, job.top, updating) {
-                (true, ..) => C_REHYDRATES,
-                (_, true, _) => C_TOPS,
-                (_, _, true) => C_UPDATES,
-                _ => C_BUILDS,
+                (true, ..) => {
+                    SEEN_FLAGS[2].fetch_or(u64::from(flags), Ordering::Relaxed);
+                    C_REHYDRATES
+                }
+                (_, true, _) => {
+                    batch_has_top = true;
+                    SEEN_FLAGS[0].fetch_or(u64::from(flags), Ordering::Relaxed);
+                    C_TOPS
+                }
+                (_, _, true) => {
+                    batch_has_update = true;
+                    SEEN_FLAGS[1].fetch_or(u64::from(flags), Ordering::Relaxed);
+                    C_UPDATES
+                }
+                _ => {
+                    batch_has_full_blas = true;
+                    SEEN_FLAGS[1].fetch_or(u64::from(flags), Ordering::Relaxed);
+                    C_BUILDS
+                }
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3507,22 +3595,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // Pre-build barrier: non-rehydrate builds may read vertices written by
+    // skinning compute shaders earlier on this list (so keep a global UAV
+    // barrier there); static rehydrates only read static/decoded buffers and
+    // only need a scoped barrier on `copies._pool` if `writes` is non-empty.
+    let mut before: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
+    if !rehydrate {
+        before.push(uav_barrier());
+    } else if !writes.is_empty() {
+        before.push(uav_barrier_for(&ready.copies._pool));
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let zone_name = if rehydrate {
+        "layer: rt builds (rehydrate)"
+    } else if batch_has_top && !batch_has_update && !batch_has_full_blas {
+        "layer: rt builds (TLAS)"
+    } else if batch_has_update && !batch_has_top && !batch_has_full_blas {
+        "layer: rt builds (BLAS update)"
+    } else if batch_has_full_blas && !batch_has_top && !batch_has_update {
+        "layer: rt builds (BLAS build)"
+    } else {
+        "layer: rt builds (mixed)"
+    };
+    crate::cardzones::own(l, zone_name);
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3539,7 +3646,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Scoped post-build UAV barriers on the actual written acceleration-structure
+        // slabs, position pool, and post-build buffer instead of a full-GPU NULL drain.
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(dest_resources.len() + 2);
+        for r in &dest_resources {
+            after.push(uav_barrier_for(r));
+        }
+        if !writes.is_empty() {
+            after.push(uav_barrier_for(&ready.copies._pool));
+        }
+        if let Some(p) = &post {
+            after.push(uav_barrier_for(&p.resource));
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -5317,4 +5438,56 @@ mod live_parts_tests {
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
+
+    #[test]
+    fn fast_build_flags_preserve_static_blas_in_dynamic_mode_and_match_updates() {
+        use super::{FastBuildMode, adjust_build_flags, parse_fast_build_mode};
+
+        assert_eq!(parse_fast_build_mode(None), FastBuildMode::Off);
+        assert_eq!(parse_fast_build_mode(Some("dynamic")), FastBuildMode::Dynamic);
+        assert_eq!(parse_fast_build_mode(Some("tlas")), FastBuildMode::Tlas);
+        assert_eq!(parse_fast_build_mode(Some("all")), FastBuildMode::All);
+
+        // Static world BLAS (PREFER_FAST_TRACE | ALLOW_COMPACTION = 0x6) stays fast-trace in Dynamic mode.
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x06), 0x06);
+        // TLAS (PREFER_FAST_TRACE = 0x4) switches to PREFER_FAST_BUILD (0x8).
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, true, 0x04), 0x08);
+        // Updatable dynamic BLAS (ALLOW_UPDATE | PREFER_FAST_TRACE = 0x5) switches to 0x9 on both build and update!
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x05), 0x09);
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x25), 0x29);
+        // Off leaves everything unchanged.
+        assert_eq!(adjust_build_flags(FastBuildMode::Off, true, 0x04), 0x04);
+    }
+}
+
+/// Concise release-build RT build summary (printed when `LARP_CARD_TIMES=1` or
+/// `LARP_RT_STRUCT_CACHE` is active).
+pub(crate) fn profile_report(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    cache::log(frames);
+    if !crate::cardzones::times() {
+        return;
+    }
+    let take = |i: usize| C[i].swap(0, Ordering::Relaxed) as f64 / frames;
+    let tops = take(C_TOPS);
+    let updates = take(C_UPDATES);
+    let builds = take(C_BUILDS);
+    let rehydrates = take(C_REHYDRATES);
+    let in_place = take(C_IN_PLACE);
+    let upd_no_struct = take(C_UPDATE_WITHOUT);
+    let larger = take(C_LARGER);
+    let scratch_short = take(C_SCRATCH_SHORT);
+    if tops + updates + builds + rehydrates == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "rt builds/frame: TLAS={tops:.2}, BLAS_update={updates:.2}, BLAS_build={builds:.2}, rehydrate={rehydrates:.2} \
+         (in_place={in_place:.2}, upd_no_struct={upd_no_struct:.2}, larger={larger:.2}, scratch_short={scratch_short:.2}); \
+         flags seen: tlas={:#x} blas={:#x} rehydrate={:#x}",
+        SEEN_FLAGS[0].load(Ordering::Relaxed),
+        SEEN_FLAGS[1].load(Ordering::Relaxed),
+        SEEN_FLAGS[2].load(Ordering::Relaxed),
+    );
 }

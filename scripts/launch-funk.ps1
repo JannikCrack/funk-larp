@@ -79,7 +79,9 @@ $opt = @{
     buffer_ahead        = 'on'
     memory_saver        = 'on'
     wc_keep             = 'on'
-    rt_struct_cache     = 'off'
+    rt_struct_cache     = 'on'
+    rt_fast_build       = 'dynamic'
+    virtual_hud         = 'off'
     f16_native          = 'off'
     interp_high_half    = 'off'
     trainer             = 'off'
@@ -157,7 +159,13 @@ if ($opt['copy_slabs'] -eq 'off') { $env:LARP_COPY_SLABS = '0'; $env:LARP_ONE_MA
 if ($opt['buffer_ahead'] -eq 'off') { $env:LARP_BUFFER_AHEAD = '0' }
 if ($opt['memory_saver'] -eq 'off') { $env:LARP_MEMORY_SAVER = '0' }
 if ($opt['wc_keep'] -eq 'off') { $env:LARP_WC_KEEP = '0' }
-if ($opt['rt_struct_cache'] -eq 'on') { $env:LARP_RT_STRUCT_CACHE = '1' }
+if ($opt['rt_struct_cache'] -eq 'on') {
+    $env:LARP_RT_STRUCT_CACHE = '1'
+    $env:LARP_RT_STRUCT_CACHE_MB = '128'
+    $env:LARP_RT_STRUCT_CACHE_SECS = '45'
+}
+if ($opt['rt_fast_build'] -and $opt['rt_fast_build'] -ne 'off') { $env:LARP_RT_FAST_BUILD = $opt['rt_fast_build'] }
+if ($opt['virtual_hud'] -eq 'on') { $env:LARP_EXPERIMENTAL_VIRTUAL_HUD = '1' }
 if ($opt['f16_native'] -eq 'on') { $env:LARP_F16_NATIVE = '1' }
 if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }

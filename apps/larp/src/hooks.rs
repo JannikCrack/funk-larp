@@ -313,6 +313,10 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((5120, 2160), (2560, 1080)), 108 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1080)), 88 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((5184, 2160), (3840, 1600)), 136 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3840, 1600)), 114 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
