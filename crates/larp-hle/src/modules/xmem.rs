@@ -257,6 +257,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
     }
+    if !at.is_null() {
+        super::heapkeep::reserved(asked_kind, flags, asked_protect); // `LARP_HEAPL_KEEP`
+    }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {

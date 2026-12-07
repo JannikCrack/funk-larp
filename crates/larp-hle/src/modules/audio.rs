@@ -1601,7 +1601,11 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+/// `LARP_AUDIO_DEVICE_MS`: the WASAPI buffer asked longer.
+mod device;
+
 pub(crate) fn module() -> HleModule {
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],

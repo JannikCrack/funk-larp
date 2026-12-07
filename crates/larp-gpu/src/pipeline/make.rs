@@ -1718,8 +1718,36 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         p.revived.store(true, Ordering::Relaxed);
         WINDOW_REVIVED.fetch_add(1, Ordering::Relaxed);
     }
-    queue(&p);
+    if first_draw()
+        && crate::cpus::WARM_OVER.load(Ordering::Relaxed)
+        && p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && super::skipped_shader(&p.shaders).is_none()
+    {
+        // Kept when made, as a used one is, so its first draw finds it.
+        let _ = p.asked.compare_exchange(u64::MAX, 0, Ordering::Relaxed, Ordering::Relaxed);
+        start(&p, REQUESTED);
+    } else {
+        queue(&p);
+    }
     p
+}
+
+/// `LARP_FIRST_DRAW=verify` (or `1`; from GIMZZY's larp fork v3.0.0, off
+/// unless set): a pipeline the title creates in play (after the menu's warm)
+/// is asked for at once, ahead of the queue, and kept when made, so its
+/// first draw finds it made instead of being skipped (`LARP_COMPILE_ASYNC`)
+/// or waiting while it is made. GIMZZY's urgent threads and report counts
+/// are not ported: here the workers already take asked-for ones first.
+fn first_draw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FIRST_DRAW").is_ok_and(|v| matches!(v.trim(), "verify" | "1"));
+        if on {
+            tracing::info!("pipelines: creations in play are made at once and kept (LARP_FIRST_DRAW)");
+        }
+        on
+    })
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1911,6 +1939,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
                     larp_core::allocator::collect_force();
                     tracing::info!(
                         made,
@@ -2277,6 +2306,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        crate::cpus::bulk_pool("pipeline makers", while_held);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2284,6 +2314,8 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
+                    // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
+                    crate::cpus::bulk_thread("pipeline makers");
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -2305,6 +2337,7 @@ fn workers() -> bool {
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
+                        crate::cpus::bulk_thread("pipeline makers");
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
