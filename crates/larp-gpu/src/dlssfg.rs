@@ -978,6 +978,29 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
+const SLFG_CAMERA: usize = 0;
+const SLFG_DILATED: usize = 1;
+const SLFG_JITTERED: usize = 2;
+
+/// `LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED` (from GIMZZY's larp fork v3.0.0;
+/// dev, unset: as before): DLSS-G's "camera motion included", "motion vectors dilated" and
+/// "motion vectors jittered" set to 0 or 1 for both backends (NGX and Streamline), to try
+/// ghosting or smearing in generated frames without a rebuild. Each read once; `default`
+/// where unset or not a number.
+fn slfg_flag(which: usize, default: u8) -> u8 {
+    static READ: OnceLock<[Option<u8>; 3]> = OnceLock::new();
+    let read = READ.get_or_init(|| {
+        ["LARP_SLFG_CAMERA", "LARP_SLFG_DILATED", "LARP_SLFG_JITTERED"].map(|name| {
+            let v = std::env::var(name).ok().and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(1));
+            if let Some(v) = v {
+                tracing::info!("frame generation: {name}={v} (DLSS-G motion flag set by hand)");
+            }
+            v
+        })
+    });
+    read[which].unwrap_or(default)
+}
+
 type M4 = [[f64; 4]; 4];
 
 fn mul(a: &M4, b: &M4) -> M4 {
@@ -1662,12 +1685,12 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
-    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+    map.set_u32(c"DLSSG.CameraMotionIncluded", u32::from(slfg_flag(SLFG_CAMERA, 1)));
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
-    map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
+    map.set_u32(c"DLSSG.MvecDilated", u32::from(slfg_flag(SLFG_DILATED, 0)));
+    map.set_u32(c"DLSSG.MvecJittered", u32::from(slfg_flag(SLFG_JITTERED, u8::from(inputs.vectors_jittered))));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
@@ -2554,12 +2577,12 @@ impl ForStreamline {
             camera_aspect_ratio: self.view.aspect,
             motion_vectors_invalid_value: 0.0,
             depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
+            camera_motion_included: abi::boolean(slfg_flag(SLFG_CAMERA, 1) != 0),
             motion_vectors_3d: abi::FALSE,
             reset: abi::boolean(self.reset),
             orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
+            motion_vectors_dilated: abi::boolean(slfg_flag(SLFG_DILATED, 0) != 0),
+            motion_vectors_jittered: abi::boolean(slfg_flag(SLFG_JITTERED, u8::from(self.vectors_jittered)) != 0),
             min_relative_linear_depth_object_separation: 40.0,
         }
     }

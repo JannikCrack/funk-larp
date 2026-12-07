@@ -123,10 +123,45 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; `LARP_CARD_RESERVE_MB`
+    /// in its place where set ([`reserve_switch`]).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_switch().unwrap_or_else(|| (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST))
     }
+}
+
+/// `LARP_CARD_RESERVE_MB=<n>` (dev, from GIMZZY's larp fork v3.0.0; MB, 1 to 4096): the
+/// texture heaps' reserve near the target is n MB, no clamp, in place of a sixteenth of the
+/// budget. Unset, `0` or anything else: today's. Read once. (GIMZZY's `report` line needs its
+/// texture heap counts, which this tree does not have; not ported.)
+fn reserve_switch() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("LARP_CARD_RESERVE_MB").unwrap_or_default();
+        let mb = parse_reserve_mb(&v);
+        match mb {
+            Some(mb) => tracing::info!("LARP_CARD_RESERVE_MB={mb}: the texture heaps' reserve near the target is {mb} MB"),
+            None if !matches!(v.trim(), "" | "0" | "off") => {
+                tracing::warn!("LARP_CARD_RESERVE_MB: {v:?} is not 1-4096 MB; off");
+            }
+            None => {}
+        }
+        mb.map(|mb| mb << 20)
+    })
+}
+
+fn parse_reserve_mb(v: &str) -> Option<u64> {
+    v.trim().parse::<u64>().ok().filter(|mb| (1..=4096).contains(mb))
+}
+
+#[cfg(test)]
+#[test]
+fn reserve_mb_parses_in_range_only() {
+    assert_eq!(parse_reserve_mb(" 512 "), Some(512));
+    assert_eq!(parse_reserve_mb("4096"), Some(4096));
+    assert_eq!(parse_reserve_mb("0"), None);
+    assert_eq!(parse_reserve_mb("4097"), None);
+    assert_eq!(parse_reserve_mb("report"), None);
 }
 
 /// The least margin between the budget and the target.
