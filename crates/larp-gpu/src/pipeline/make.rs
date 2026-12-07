@@ -2740,7 +2740,7 @@ mod tests {
         // value used for the give-back would drop.
         static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
+        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, 0, |left| {
             assert!(left <= Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
         });
@@ -2751,7 +2751,7 @@ mod tests {
 
 #[cfg(test)]
 mod leave_out_tests {
-    use super::parse_leave_out;
+    use super::*;
 
     #[test]
     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
