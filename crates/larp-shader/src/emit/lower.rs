@@ -4276,18 +4276,28 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let c = self.cur;
+        let place = if super::switches::memory_fast_fault() {
+            // Power-of-two mask inside the guarded fault branch instead of a
+            // 13-op URem(page, 4095) running on every mapped memory access.
+            const FAST_MASK: u32 = (MEMORY_FAULTS >> 1) - 1;
+            const { assert!((FAST_MASK + 1).is_power_of_two() && FAST_MASK + 1 < MEMORY_FAULTS) };
+            let mask = k(self, FAST_MASK);
+            self.s.m.bin(c, Bin::And, page, mask)
+        } else {
+            let places = k(self, MEMORY_FAULTS - 1);
+            self.s.m.bin(c, Bin::URem, page, places)
+        };
+        let one = k(self, 1);
+        let place = self.s.m.bin(c, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            c,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -4873,6 +4883,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if super::switches::fast_float() & super::switches::fast_float::MAX_MIN != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5039,6 +5052,24 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if super::switches::fast_float() & super::switches::fast_float::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary(35, v, low);
+                return self.binary(36, t, high);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5061,6 +5092,11 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if super::switches::fast_float() & super::switches::fast_float::FRACT != 0
+            && below_one == f32::from_bits(0x3F7F_FFFF)
+        {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);

@@ -134,7 +134,12 @@ impl Case {
             let mapped = page == 0 || self.resident;
             if self.active && !mapped {
                 let page = (self.boundary / PAGE_BYTES) as u32;
-                data[3][(page % (MEMORY_FAULTS - 1) + 1) as usize] = page;
+                let slot = if larp_shader::emit::switches::memory_fast_fault() {
+                    (page & ((MEMORY_FAULTS >> 1) - 1)) + 1
+                } else {
+                    page % (MEMORY_FAULTS - 1) + 1
+                };
+                data[3][slot as usize] = page;
             }
             let store = STORE_BASE + k as u32;
             match self.op {
