@@ -88,6 +88,24 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
+    // groups of 8 x 8: one console wave a tile). Found from a frame capture (community patch,
+    // nullpaste.org/rAgI_uV_eEkj): without a rule the picture had flat 8 x 4-pixel blocks (one
+    // host wave of 32 lanes, half the tile) left unlit in shadowed and lit places alike. Not read
+    // from its code: the rule is tried first, and the translation goes on as before if it does
+    // not take.
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // The one 64-lane program among the ray-traced local shadows' trace passes (its siblings
+    // 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355 and
+    // dbdbf36298727135 have replacements; e6ac855a4cddb16d is a 32-lane program). One console
+    // wave of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list): its lanes' ballots,
+    // reductions and first-lane reads decide for the tile, and it writes the tile's word of the
+    // per-light grid (11520 x 136, R32) the light passes read to take a flat value or an atlas
+    // slot. Without a rule it was taken last of all with each host wave on its own: each 8 x 4
+    // half decided for the tile, and the half that wrote last left the other half's pixels flat
+    // (8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low). Same
+    // source.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
