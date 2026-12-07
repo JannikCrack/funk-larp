@@ -10305,7 +10305,13 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            // With `LARP_CARD_WAIT=1` a removed device ends the
+                            // wait, and the removal check below ends the run.
+                            if cardwait::mode() == 0 {
+                                WaitForSingleObject(self.event, INFINITE);
+                            } else {
+                                let _ = cardwait::wait(self.event, "a synchronous submission");
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12878,9 +12884,12 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        if cardwait::mode() == 0 {
+            // SAFETY: an event of ours.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+        } else if cardwait::wait(event, what) == cardwait::Ended::Removed {
+            fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
     }
 }
 
@@ -13390,6 +13399,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::copyslab::frame(); // `LARP_COPY_SLABS`: per-frame counts, the worker's nudge
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -13726,6 +13736,8 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
+            crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();
             if let Some([avail, _, commit, limit, _]) = pc_memory()
                 && (avail < (4u64 << 30) || limit.saturating_sub(commit) < (6u64 << 30))
@@ -15776,6 +15788,9 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
     }
     upper.contains("RTX 50")
 }
+
+/// `LARP_CARD_WAIT=report|1` (cnf-extras): timed, sliced card waits with a removed-device check and a bound.
+mod cardwait;
 
 #[cfg(test)]
 mod borderless_tests {

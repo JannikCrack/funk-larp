@@ -30,13 +30,19 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+/// Panic catch around our part of a hook (cnf-extras; used by `recguard`).
+pub mod hookguard;
 pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod rainrange;
+/// `LARP_RECSET_GUARD=report|1` (cnf-extras): the record-set 16-bit overflow guard.
+pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+/// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
+pub mod stallfeed;
 pub mod vehicle;
 
 pub use host::HostPolicy;

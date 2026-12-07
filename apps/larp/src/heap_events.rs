@@ -13,6 +13,11 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
+/// `LARP_VIEW_FINISH_GUARD=report|1` (cnf-extras): a bound on the view
+/// finish fill's instance-map probe (a detour on the fill the
+/// `view_finished` hook's function calls).
+mod view_guard;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
@@ -207,6 +212,8 @@ extern "system" fn flipping() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    // The view finish guard's frame count and 5 s line (nothing when off).
+    view_guard::flipped();
     if !heapfeed::on() {
         return original();
     }
@@ -1491,6 +1498,10 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// without all of them the heap is not fed (its buffers have host copies
 /// of their own). Call before the title runs.
 pub fn heap_events(blake3_hex: &str, base: usize) {
+    // The view finish guard (`LARP_VIEW_FINISH_GUARD=report|1`; unset:
+    // nothing placed), whatever the heap events' table says.
+    // SAFETY: the image is mapped at `base` and no title code runs yet.
+    unsafe { view_guard::install(blake3_hex, base) };
     let Some(events) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
         tracing::warn!("hook: none for this build (heap events); the graphics heap is not fed");
         return;

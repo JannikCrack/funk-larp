@@ -53,6 +53,10 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`, cnf-extras; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
     quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -274,6 +278,20 @@ pub fn run(
     apply_screen_effect_patches(&image);
     // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).
     apply_zen2_patches(&image);
+    // Last of the hooks in the title's code, so that its byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`, cnf-extras; unset: nothing is changed).
+    // Only for the build the hook tables know; every byte relied on is
+    // compared first and nothing is placed on a difference.
+    // SAFETY: the image is mapped at its base, its size in bytes, and no
+    // title code runs yet.
+    unsafe {
+        larp_hle::recguard::install(
+            image.base(),
+            image.info().size_of_image as usize,
+            larp_game::hooks::hooks(&hash).is_some(),
+        )
+    };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

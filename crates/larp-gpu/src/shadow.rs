@@ -136,6 +136,12 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// `LARP_COPY_SLABS`: the standing piece `buffer` is (given back to the
+    /// stock when the copy goes, `crate::copyslab`); `None` as today.
+    slab: Option<crate::copyslab::Slab>,
+    /// `LARP_COPY_SLABS`: a small committed card copy a card slab would
+    /// serve, counted alive (`crate::copyslab::card_made`).
+    card_small: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1478,7 +1484,17 @@ impl Drop for Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
-        if self.mapped {
+        // `LARP_COPY_SLABS`: a slab in the card's memory is `mapped` but was
+        // not counted among the mapped windows' bytes; the piece goes back
+        // to the stock (after the running submissions, `crate::copyslab`).
+        let slab_card = self.slab.as_ref().is_some_and(crate::copyslab::Slab::card);
+        if let Some(slab) = self.slab.take() {
+            crate::copyslab::give_back(slab);
+        }
+        if self.card_small {
+            crate::copyslab::card_gone(self.len.next_multiple_of(1 << 16));
+        }
+        if self.mapped && !slab_card {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
@@ -1498,6 +1514,7 @@ impl Drop for Shadow {
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
+            crate::copyslab::alive(self.len.next_multiple_of(1 << 16), false); // `LARP_COPY_SLABS`
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -1992,6 +2009,8 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
+            card_small: false,
         }
     }
 
@@ -2037,9 +2056,30 @@ impl Shadow {
             }
             buffer
         });
+        let counting = crate::copyslab::card_counting();
+        let mut card_made = None;
+        let mut slab = None;
         let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            Some(buffer) => {
+                if counting {
+                    crate::copyslab::card_not_served(false);
+                }
+                buffer
+            }
+            None => match (!window).then(|| crate::copyslab::take_card(size)).flatten() {
+                // `LARP_COPY_SLABS=verify|1`: a standing card piece.
+                Some(s) => {
+                    let buffer = s.resource().clone();
+                    slab = Some(s);
+                    buffer
+                }
+                None => {
+                    let at = counting.then(std::time::Instant::now);
+                    let buffer = host()?.owned_title_buffer(size, None)?;
+                    card_made = at.map(|at| at.elapsed().as_nanos() as u64);
+                    buffer
+                }
+            },
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2048,7 +2088,16 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        if let Some(ns) = card_made {
+            if window {
+                crate::copyslab::card_not_served(true);
+            } else {
+                let kind = if shadow.taken { crate::copyslab::CardKind::Taken } else { crate::copyslab::CardKind::Owned };
+                shadow.card_small = crate::copyslab::card_made(kind, size, ns);
+            }
+        }
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2166,6 +2215,13 @@ impl Shadow {
         Some((buffer, at, bytes))
     }
 
+    /// `LARP_COPY_SLABS=verify|1`: a reused card piece's width, which the
+    /// copy's first upload fills whole (title bytes or zeros, then zeros);
+    /// `None` for any other copy.
+    fn slab_fill(&self) -> Option<u64> {
+        self.slab.as_ref().filter(|s| s.needs_fill()).map(crate::copyslab::Slab::bytes)
+    }
+
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
     pub(crate) fn fed(&self) -> bool {
         self.fed
@@ -2203,7 +2259,16 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // `LARP_COPY_SLABS=verify|1`: a standing card piece, else committed.
+        let slab = crate::copyslab::take_card(size);
+        let (buffer, card_made) = match &slab {
+            Some(s) => (s.resource().clone(), None),
+            None => {
+                let at = crate::copyslab::card_counting().then(std::time::Instant::now);
+                let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                (buffer, at.map(|at| at.elapsed().as_nanos() as u64))
+            }
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2211,6 +2276,10 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
+        if let Some(ns) = card_made {
+            shadow.card_small = crate::copyslab::card_made(crate::copyslab::CardKind::Uploaded, size, ns);
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -2787,6 +2856,41 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let bytes = self.update_body(address, len);
+        // `LARP_COPY_SLABS=verify`: a sampled slab copy's first update
+        // compared with title memory.
+        if bytes > 0
+            && let Some(slab) = &self.slab
+            && crate::copyslab::wants_compare(slab)
+        {
+            self.slab_compare(address, len);
+        }
+        bytes
+    }
+
+    /// `LARP_COPY_SLABS=verify`: the copy's bytes of `[address, address +
+    /// len)` against two reads of title memory (a range shaders may be
+    /// writing, or title bytes changing between the reads, is not judged).
+    fn slab_compare(&self, address: usize, len: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to || self.data.is_null() {
+            return;
+        }
+        let busy = self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from);
+        let n = to - from;
+        let mut first = vec![0u8; n];
+        let mut again = vec![0u8; n];
+        let ok1 = crate::host::read_title(from as *const u8, &mut first);
+        // SAFETY: inside the copy's mapping; the card may write it meanwhile
+        // (then `busy` above, or a byte it held at some moment).
+        let copy = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) }.to_vec();
+        let ok2 = crate::host::read_title(from as *const u8, &mut again);
+        crate::copyslab::compared(&copy, ok1.then_some(&first[..]), ok2.then_some(&again[..]), busy);
+    }
+
+    /// [`Shadow::update`]'s work.
+    fn update_body(&self, address: usize, len: usize) -> usize {
         let _zone = larp_tracy::zone_fine!("mirror: bring a range up to date");
         // Memory the GPU owns: the copy holds its bytes.
         if self.owned {
@@ -3930,6 +4034,16 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
+    owned_upload_held_keep(&mut sends, piece, shadow, why);
+}
+
+/// [`owned_upload_held`] with the lock's guard lent, kept by the caller.
+fn owned_upload_held_keep(
+    sends: &mut std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
@@ -3981,6 +4095,39 @@ fn owned_upload_held(
         }
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// `LARP_COPY_SLABS`: the first upload of a copy in a reused card piece of
+/// `bytes` (cut in `piece`, `bytes` long): with `title`, the title's bytes
+/// for the copy's length as [`owned_upload_held`] sends them (its hashes and
+/// counts included), then zeros to the piece's end; else zeros only.
+fn slab_fill_held(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    title: bool,
+    bytes: u64,
+) {
+    let len = shadow.len.min(bytes);
+    let data = piece.data;
+    if title {
+        // The title's part, queued by the common path with the copy's own
+        // length, then the send widened to the whole piece with the tail
+        // zeroed in the same section of the lock.
+        let before = sends.sends.len();
+        owned_upload_held_keep(&mut sends, piece, shadow, Upload::First);
+        // SAFETY: the piece's mapping, `bytes` long (cut for `bytes`).
+        unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (bytes - len) as usize) };
+        if let Some(send) = sends.sends.get_mut(before) {
+            send.len = bytes;
+        }
+        return;
+    }
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    // SAFETY: the piece's mapping, `bytes` long.
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: bytes, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4471,6 +4618,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
     let mut upload: Option<crate::staging::Made> = None;
+    // `LARP_ONE_MAKER=1`: this ask waited for another thread's making of
+    // the copy (its answer is then checked: `crate::copyslab::after_wait`).
+    let mut waited = false;
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -4498,12 +4648,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        waited_note(waited, shadow, address, end, false);
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
                         note_small(shadow);
+                        waited_note(waited, shadow, address, end, false);
                         return Some(shadow.clone());
                     }
                 }
@@ -4534,15 +4688,36 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // `LARP_ONE_MAKER`: one maker per copy. With `1`, a thread that plans
+        // a copy another thread is making waits for that making to end and
+        // asks again; the maker holds `_maker` until its copy is stored or
+        // lost (the end of this pass of 'ask). The fed heap has a lock of
+        // its own ([`fed_for`]).
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+            match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => {
+                    waited = true;
+                    continue 'ask;
+                }
+            }
+        };
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+        let copy = {
+            // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+            crate::bufahead::creating();
+            match plan {
+                Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+                Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+                Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => Arc::new(mirrored(key.0, bytes)?),
+                },
+                Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+            }
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -4556,7 +4731,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let Some(entry) = entry else {
                 drop(map);
-                lost(copy);
+                lost(copy, false);
                 continue 'ask;
             };
             // An uploaded copy of a buffer object that left its class is
@@ -4565,8 +4740,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if !stale && let Some(shadow) = &entry.shadow {
                 let shadow = shadow.clone();
                 drop(map);
-                lost(copy);
+                lost(copy, true);
                 note_small(&shadow);
+                waited_note(waited, &shadow, address, end, true);
                 return Some(shadow);
             }
             // A taken buffer whose title memory holds bytes the CPU wrote
@@ -4574,9 +4750,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let title_first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            // `LARP_COPY_SLABS`: a reused card piece is filled whole by the
+            // first upload: the title's bytes where they go up, else zeros
+            // (a committed copy starts zeroed).
+            let fill = copy.slab_fill();
+            let first = title_first || fill.is_some();
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(fill.unwrap_or(copy.len), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -4598,7 +4779,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if let Some(rb) = &copy.readback {
                 rb.copy_made(&copy);
             }
-            if first && copy.uploaded.is_none() {
+            if title_first && copy.uploaded.is_none() {
                 entry.upload = false;
             }
             let old = if stale { entry.shadow.take() } else { None };
@@ -4608,8 +4789,23 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
+                Some((sends, piece)) => {
+                    match fill {
+                        Some(bytes) => {
+                            slab_fill_held(sends, piece, &copy, title_first, bytes);
+                            crate::copyslab::card_filled(Some(bytes));
+                        }
+                        None => owned_upload_held(sends, piece, &copy, Upload::First),
+                    }
+                }
+                None if first => {
+                    if fill.is_some() {
+                        crate::copyslab::card_filled(None);
+                    }
+                    if title_first {
+                        no_upload(&copy);
+                    }
+                }
                 None => {}
             }
             if let Some(old) = old {
@@ -4619,18 +4815,34 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
+            waited_note(waited, &copy, address, end, true);
             return Some(copy);
         }
+    }
+}
+
+/// `LARP_ONE_MAKER=1`: an answer of [`lookup`] after a wait for another
+/// thread's making (`made`: this thread made a copy after all), and whether
+/// it holds the asked range (must; the fed heap's copy holds its heap).
+fn waited_note(waited: bool, copy: &Shadow, address: u64, end: u64, made: bool) {
+    if waited {
+        crate::copyslab::after_wait(made, copy.fed || (copy.start <= address && end <= copy.start + copy.len));
     }
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
 /// table held (counted, diagnostics builds). The fed heap's copy is not
 /// lost: the feed holds it.
-fn lost(copy: Arc<Shadow>) {
+///
+/// `beaten`: another thread stored a copy first (else the entry changed).
+fn lost(copy: Arc<Shadow>, beaten: bool) {
     #[cfg(feature = "diagnostics")]
     if !copy.fed {
         LOST.fetch_add(1, Ordering::Relaxed);
+    }
+    // `LARP_ONE_MAKER`: counted in release builds too.
+    if !copy.fed {
+        crate::copyslab::copy_lost(beaten);
     }
     drop(copy);
 }
@@ -4680,6 +4892,14 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    // `LARP_COPY_SLABS`: under 1 MiB (never a copy on the card,
+    // [`card_for`]), counted, and with the slabs live a standing piece if
+    // one is in stock: no host call at all.
+    if size < CARD_LEAST
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, size, slab));
+    }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
@@ -4708,9 +4928,32 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
+        crate::copyslab::alive(size, true); // `LARP_COPY_SLABS`
     }
     shadow.card = card;
     Some(shadow)
+}
+
+/// [`mirrored`]'s copy on a standing piece (`LARP_COPY_SLABS`): the piece's
+/// buffer is of the copy's size on 64 KiB, as `Host::shared_buffer`'s, zero
+/// at hand-out, and in the PC's memory as today (or, with
+/// `LARP_COPY_SLABS_MEM=card`, in the card's memory the CPU maps: marked
+/// `mapped` as a mapped window is).
+fn slab_copy(start: u64, len: u64, size: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    if slab.card() {
+        shadow.mapped = true;
+    } else {
+        SMALL[0].fetch_add(1, Ordering::Relaxed);
+        crate::copyslab::alive(size, true);
+    }
+    shadow.slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the
@@ -4890,6 +5133,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+    crate::bufahead::creating();
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
