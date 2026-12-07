@@ -3274,9 +3274,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            // Flush both prior writes to the instance array in `copies._pool` and any
+            // title compute-shader UAV writes to the TLAS `source` instance buffer
+            // before the instance-table pass reads `source`.
+            l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);

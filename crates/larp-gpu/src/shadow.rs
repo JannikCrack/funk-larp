@@ -4159,6 +4159,19 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Total bytes of non-readback uploads currently queued in [`OWNED_SENDS`],
+/// without draining them.
+pub(crate) fn owned_pending_bytes() -> u64 {
+    if !owned_sends_waiting() {
+        return 0;
+    }
+    let s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    s.sends
+        .iter()
+        .filter(|send| send.copy.readback().is_none())
+        .fold(0u64, |acc, send| acc.saturating_add(send.len))
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The

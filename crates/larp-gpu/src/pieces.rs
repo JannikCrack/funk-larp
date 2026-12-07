@@ -852,6 +852,19 @@ fn release_room(len: u64) {
     }
 }
 
+/// Whether piece upload copies are currently waiting for the next submission.
+pub(crate) fn has_copies() -> bool {
+    HAS_COPIES.load(Ordering::Acquire)
+}
+
+/// Total queued piece upload bytes waiting for the next submission, without draining.
+pub(crate) fn pending_bytes() -> u64 {
+    if !has_copies() {
+        return 0;
+    }
+    state().as_ref().map_or(0, |s| s.bytes)
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {

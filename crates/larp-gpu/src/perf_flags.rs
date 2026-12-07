@@ -57,9 +57,71 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Kick large queued buffer uploads (`heapfeed` / `owned_sends` / ready `pieces`)
+/// onto `copy_queue` + signal `copy_fence` at the very start of `Host::submit`
+/// so DMA overlaps with CPU submission preparation (`AskOnce` / `run_deferred` /
+/// `prelude` / RT builds / `texture_send`). Default ON (`0` / `off` disables).
+#[inline]
+pub(crate) fn early_copy_kick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
+}
+
+/// Request `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` for `Host::copy_queue` (falling
+/// back cleanly to `NORMAL` if the driver refuses). Default ON (`0` / `off` disables).
+#[inline]
+pub(crate) fn copy_queue_high_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COPY_QUEUE_HIGH_PRIO", "high-priority D3D12 copy queue")
+}
+
+/// Default threshold (in bytes) below which eligible `GRAPHICS`-queue buffer
+/// uploads run inline on the `GRAPHICS` queue instead of triggering a cross-engine
+/// `copy_queue` -> `GRAPHICS` fence wait.
+const DEFAULT_DIRECT_COPY_BYTES: u64 = 512 << 10;
+
+fn parse_direct_copy_limit(value: Option<&std::ffi::OsStr>) -> u64 {
+    let Some(raw) = value.and_then(|v| v.to_str()).map(str::trim) else {
+        return DEFAULT_DIRECT_COPY_BYTES;
+    };
+    if raw.is_empty() {
+        return DEFAULT_DIRECT_COPY_BYTES;
+    }
+    if raw.eq_ignore_ascii_case("off") || raw == "0" {
+        return 0;
+    }
+    if raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("max") {
+        return u64::MAX;
+    }
+    match raw.parse::<u64>() {
+        Ok(kb) => kb.saturating_mul(1024),
+        Err(_) => DEFAULT_DIRECT_COPY_BYTES,
+    }
+}
+
+/// Byte threshold for inlining eligible `GRAPHICS`-queue uploads directly on
+/// `GRAPHICS` (`LARP_DIRECT_COPY_KB`, default `512` KiB; `0`/`off` disables;
+/// `all`/`max` routes all eligible graphics-queue uploads direct).
+#[inline]
+pub(crate) fn direct_copy_limit_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let bytes = parse_direct_copy_limit(std::env::var_os("LARP_DIRECT_COPY_KB").as_deref());
+        if bytes == u64::MAX {
+            tracing::info!("perf: direct-queue buffer upload fast path (LARP_DIRECT_COPY_KB=all)");
+        } else {
+            tracing::info!(
+                kb = bytes / 1024,
+                "perf: direct-queue buffer upload fast path (LARP_DIRECT_COPY_KB)"
+            );
+        }
+        bytes
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{DEFAULT_DIRECT_COPY_BYTES, flag_on, parse_direct_copy_limit};
     use std::ffi::OsStr;
 
     #[test]
@@ -78,5 +140,18 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn direct_copy_limit_parses_defaults_kb_off_and_all() {
+        assert_eq!(parse_direct_copy_limit(None), DEFAULT_DIRECT_COPY_BYTES);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new(""))), DEFAULT_DIRECT_COPY_BYTES);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new(" off "))), 0);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new("256"))), 256 << 10);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new(" 1024 "))), 1024 << 10);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new("all"))), u64::MAX);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new("MAX"))), u64::MAX);
+        assert_eq!(parse_direct_copy_limit(Some(OsStr::new("garbage"))), DEFAULT_DIRECT_COPY_BYTES);
     }
 }

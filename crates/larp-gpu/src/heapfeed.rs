@@ -1772,6 +1772,15 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Total queued bytes waiting for a submission, without draining the queue.
+pub(crate) fn queued_bytes() -> u64 {
+    if !queued() {
+        return 0;
+    }
+    let feed = feed();
+    feed.queued.iter().fold(0u64, |acc, q| acc.saturating_add(q.len))
+}
+
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
 fn take_queued_pieces<T>(

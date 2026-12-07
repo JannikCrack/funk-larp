@@ -207,6 +207,65 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Since the last frame line: direct-queue buffer upload fast-path counters:
+/// [0] copies, [1] bytes, [2] direct lists, [3] early copy-queue kicks,
+/// [4] pieces batches routed direct to avoid `tiles_fence` ping-pong.
+static COPY_DIRECT_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const DIRECT_COPIES: usize = 0;
+const DIRECT_BYTES: usize = 1;
+const DIRECT_LISTS: usize = 2;
+const EARLY_KICKS: usize = 3;
+const TILES_DIRECT: usize = 4;
+
+fn record_direct_copy_stats(local: &[u64; 2 * COPY_CLASSES], lists: u64) {
+    let mut copies = 0u64;
+    let mut bytes = 0u64;
+    for k in 0..COPY_CLASSES {
+        copies += local[2 * k];
+        bytes += local[2 * k + 1];
+    }
+    if copies != 0 {
+        COPY_DIRECT_STATS[DIRECT_COPIES].fetch_add(copies, Ordering::Relaxed);
+    }
+    if bytes != 0 {
+        COPY_DIRECT_STATS[DIRECT_BYTES].fetch_add(bytes, Ordering::Relaxed);
+    }
+    if lists != 0 {
+        COPY_DIRECT_STATS[DIRECT_LISTS].fetch_add(lists, Ordering::Relaxed);
+    }
+}
+
+fn retire_copy_batch(
+    pieces: Vec<CopyUp>,
+    up: Vec<crate::shadow::OwnedSend>,
+    heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+) {
+    let mut retired_bytes: usize = pieces
+        .iter()
+        .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+    let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+    let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+    for send in up {
+        if send.own_buffer() {
+            retired_bytes = retired_bytes.saturating_add(send.len as usize);
+            retired_up.push(send.upload);
+        }
+        retired_shadows.push(send.copy);
+    }
+    if let Some((queued, _buffer)) = heap {
+        for q in queued {
+            if q.arena.is_none() {
+                retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                retired_up.push(q.buffer);
+            }
+        }
+    }
+    if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+        retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+    }
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -649,13 +708,26 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let d: [u64; 5] = std::array::from_fn(|i| COPY_DIRECT_STATS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && d.iter().all(|&v| v == 0) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let direct_note = if d.iter().any(|&v| v != 0) {
+        format!(
+            "; direct-queue fast path: {:.1} copies ({:.2} MB) in {:.1} lists, {:.1} early kicks, {:.1} tiles-pingpong avoids",
+            n(d[DIRECT_COPIES]),
+            mb(d[DIRECT_BYTES]),
+            n(d[DIRECT_LISTS]),
+            n(d[EARLY_KICKS]),
+            n(d[TILES_DIRECT]),
+        )
+    } else {
+        String::new()
+    };
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
@@ -665,7 +737,7 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached{direct_note}",
         h.0,
         h.1,
         o.0,
@@ -2491,10 +2563,26 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
+        let copy_queue: ID3D12CommandQueue = if crate::perf_flags::copy_queue_high_prio() {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                })
+                .or_else(|e| {
+                    tracing::debug!(error = %e, "copy queue: HIGH priority unavailable, falling back to NORMAL");
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })
+                })?
+        } else {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?
+        };
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -7284,31 +7372,57 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
-    /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
-        let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
+    /// Ahead of CPU submission prep (`AskOnce`, `run_deferred`, `prelude`, RT builds,
+    /// `texture_send`): kicks any large pending upload batch (`> LARP_DIRECT_COPY_KB`,
+    /// or any batch when direct inlining is unavailable) onto `copy_queue` and signals
+    /// `copy_fence` immediately so PCIe DMA overlaps with submission preparation.
+    ///
+    /// Returns any drained readback sends (kept in FIFO order for `small_and_heap_send`)
+    /// and whether any `pieces` copies were sent to `copy_queue` in this early kick.
+    fn early_copy_send(&self, number: u64, can_direct: bool) -> (Vec<crate::shadow::OwnedSend>, bool) {
+        let _zone = larp_tracy::zone!("early_copy_send");
+        let has_heap = crate::heapfeed::queued();
+        let has_owned = crate::shadow::owned_sends_waiting();
+        let has_pieces = crate::pieces::has_copies();
+        if !has_heap && !has_owned && !has_pieces {
+            return (Vec::new(), false);
+        }
+        let direct_limit = if can_direct {
+            crate::perf_flags::direct_copy_limit_bytes()
+        } else {
+            0
+        };
+        if direct_limit == u64::MAX {
+            return (Vec::new(), false);
+        }
+        // Only pull pieces early when no geometry tile mapping is pending on GRAPHICS,
+        // so `early_copy_send` never blocks `copy_queue` on `tiles_fence`.
+        let pieces_ready = has_pieces && !crate::sparse::pending() && !self.tiles_fence_pending();
+        if direct_limit > 0 {
+            let pending = crate::heapfeed::queued_bytes()
+                .saturating_add(crate::shadow::owned_pending_bytes())
+                .saturating_add(if pieces_ready { crate::pieces::pending_bytes() } else { 0 });
+            if pending <= direct_limit {
+                return (Vec::new(), false);
+            }
+        }
+        let pieces = if pieces_ready { crate::pieces::take() } else { Vec::new() };
+        let owned_all = if has_owned {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
+        let (readback, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
+        let heap = if has_heap {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let mut sent_pieces = false;
         if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -7344,33 +7458,136 @@ impl Host {
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
+            self.signal_copies();
+            COPY_DIRECT_STATS[EARLY_KICKS].fetch_add(1, Ordering::Relaxed);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
+                sent_pieces = true;
             }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
+            retire_copy_batch(pieces, up, heap);
+        }
+        (readback, sent_pieces)
+    }
+
+    /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
+    /// `small_send` (non-readback), and `heapfeed` copies into either the
+    /// direct-queue fast path (for small batches or `tiles_fence` ping-pong
+    /// avoidance when no compute flights are active) or a single `copy_send_refs`
+    /// submission with zero per-copy COM clones and batched retirement.
+    fn small_and_heap_send(
+        &self,
+        number: u64,
+        can_direct: bool,
+        mut early_readback: Vec<crate::shadow::OwnedSend>,
+        early_sent_pieces: bool,
+    ) {
+        let _zone = larp_tracy::zone!("small_and_heap_send");
+        let pieces = crate::pieces::take();
+        let owned_all = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::owned_sends(number)
+        } else {
+            Vec::new()
+        };
+        let (owned_late, up): (Vec<_>, Vec<_>) = owned_all
+            .into_iter()
+            .partition(|send| send.copy.readback().is_some());
+        early_readback.extend(owned_late);
+        let owned = early_readback;
+        let heap = if crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        let can_direct = can_direct && !self.has_flights(crate::queues::COMPUTE, 0);
+        let direct_limit = if can_direct {
+            crate::perf_flags::direct_copy_limit_bytes()
+        } else {
+            0
+        };
+        let mut pieces_handled_direct = false;
+        if !pieces.is_empty() {
+            crate::sparse::send(self);
+            if can_direct && direct_limit > 0 && self.tiles_fence_pending() {
+                // `sparse::send` just mapped geometry tiles on GRAPHICS and signalled
+                // `tiles_fence` behind in-flight graphics work. Running `pieces` copies
+                // directly on GRAPHICS avoids a Graphics -> tiles_fence -> Copy ->
+                // copy_fence -> Graphics round-trip bubble AND keeps `up`/`heap`
+                // unblocked from `tiles_fence`.
+                let piece_refs: Vec<CopyRef<'_>> = pieces
+                    .iter()
+                    .map(|c| CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    })
+                    .collect();
+                self.direct_copy_send_refs(number, &piece_refs, early_sent_pieces);
+                drop(piece_refs);
+                crate::pieces::sent(&pieces);
+                COPY_DIRECT_STATS[TILES_DIRECT].fetch_add(1, Ordering::Relaxed);
+                pieces_handled_direct = true;
+            }
+        }
+        let rem_pieces_len = if pieces_handled_direct { 0 } else { pieces.len() };
+        let total = rem_pieces_len + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        if total > 0 {
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            let mut total_bytes: u64 = 0;
+            if !pieces_handled_direct {
+                for c in &pieces {
+                    total_bytes = total_bytes.saturating_add(c.len);
+                    copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    });
                 }
-                retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            for send in &up {
+                total_bytes = total_bytes.saturating_add(send.len);
+                copies.push(CopyRef {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: &send.copy.buffer,
+                    from: &send.upload,
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                });
+            }
+            if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
-                    }
+                    total_bytes = total_bytes.saturating_add(q.len);
+                    copies.push(CopyRef {
+                        class: CopyClass::Heap,
+                        to: buffer,
+                        from: &q.buffer,
+                        offset: q.offset,
+                        at: q.at,
+                        len: q.len,
+                    });
                 }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            if can_direct && direct_limit > 0 && total_bytes <= direct_limit {
+                self.direct_copy_send_refs(number, &copies, true);
+            } else {
+                if !pieces_handled_direct && !pieces.is_empty() {
+                    self.copies_behind_tiles();
+                }
+                self.copy_send_refs(number, &copies);
             }
+            drop(copies);
+            if !pieces_handled_direct && !pieces.is_empty() {
+                crate::pieces::sent(&pieces);
+            }
+        }
+        if pieces_handled_direct || total > 0 {
+            retire_copy_batch(pieces, up, heap);
         }
         if owned.is_empty() {
             return;
@@ -7422,6 +7639,115 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Executes buffer uploads directly on the `GRAPHICS` queue via recycled
+    /// Direct lists (`small_list`), avoiding cross-engine `copy_queue` ->
+    /// `GRAPHICS` fence stalls for small batches and `tiles_fence` round-trips.
+    fn direct_copy_send_refs(
+        &self,
+        number: u64,
+        copies: &[CopyRef<'_>],
+        order_behind_copy_queue: bool,
+    ) {
+        let _zone = larp_tracy::zone!("direct_copy_send");
+        if copies.is_empty() {
+            return;
+        }
+        let opt = crate::perf_flags::opt_copy_batch();
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let count = runs.len();
+        if count == 0 {
+            return;
+        }
+        if order_behind_copy_queue {
+            // Preserve FIFO/WAW order against any earlier copy-queue upload;
+            // zero-wait no-op whenever copy_queue already caught up.
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+            runs.emit(k, info, opt, |i, len| {
+                let c = &copies[i];
+                // SAFETY: the list is open and the caller keeps both buffers alive.
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                local[2 * c.class as usize] += 1;
+                local[2 * c.class as usize + 1] += len;
+            });
+        };
+        let mut first_list: Option<Small> = None;
+        if opt && count > 1 {
+            let Some((lease, list)) = self.small_list() else {
+                fail(format_args!("no host list for direct buffer uploads"));
+            };
+            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                let global = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                };
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                };
+                crate::cardzones::layer(&list, true, "layer: direct buffer uploads");
+                let mut local = [0u64; 2 * COPY_CLASSES];
+                // SAFETY: `list` is open on this thread's direct allocator; buffers
+                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
+                // enhanced barrier orders overlapping runs within this list.
+                let sent = unsafe {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        for r_idx in 0..count {
+                            if r_idx > 0 {
+                                list7.Barrier(&[group]);
+                            }
+                            emit_run(&list, r_idx, &mut local);
+                        }
+                        crate::cardzones::layer_close(&list);
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })
+                };
+                if let Err(e) = sent {
+                    fail(format_args!("direct buffer uploads could not be sent on the graphics queue ({e})"));
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+                keep_small(number, (lease, list), Vec::new());
+                record_direct_copy_stats(&local, 1);
+                return;
+            }
+            first_list = Some((lease, list));
+        }
+        for r_idx in 0..count {
+            let Some((lease, list)) = first_list.take().or_else(|| self.small_list()) else {
+                fail(format_args!("no host list for direct buffer uploads"));
+            };
+            crate::cardzones::layer(&list, true, "layer: direct buffer uploads");
+            let mut local = [0u64; 2 * COPY_CLASSES];
+            // SAFETY: the list's last submission finished; live buffers (kept until `number` finishes).
+            let sent = unsafe {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    emit_run(&list, r_idx, &mut local);
+                    crate::cardzones::layer_close(&list);
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("direct buffer uploads could not be sent on the graphics queue ({e})"));
+            }
+            self.card_sent(crate::queues::GRAPHICS);
+            keep_small(number, (lease, list), Vec::new());
+            record_direct_copy_stats(&local, 1);
+        }
     }
 
     fn small_send(&self, number: u64) {
@@ -9704,6 +10030,18 @@ impl Host {
         self.tiles_sent.store(value, Ordering::Relaxed);
     }
 
+    /// Whether geometry tile mappings sent to the graphics queue have not
+    /// completed yet on the GPU (so calling [`Host::copies_behind_tiles`]
+    /// would stall `copy_queue` behind in-flight graphics work).
+    fn tiles_fence_pending(&self) -> bool {
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        if value <= self.tiles_waited.load(Ordering::Relaxed) {
+            return false;
+        }
+        // SAFETY: a plain fence completion query.
+        unsafe { self.tiles_fence.GetCompletedValue() < value }
+    }
+
     /// The copy queue runs nothing sent to it from here on before the
     /// graphics queue has mapped every chunk of the pieces' buffers whose
     /// mapping was sent to it so far: a wait on the copy queue for the mappings' fence,
@@ -10148,6 +10486,18 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // Kick large pending uploads (`heapfeed` / `owned_sends` / ready `pieces`)
+        // onto `copy_queue` + signal `copy_fence` BEFORE CPU submission prep so
+        // PCIe DMA overlaps with `AskOnce`, `run_deferred`, `prelude` (RT builds),
+        // and `texture_send`. Small batches stay for the direct-queue fast path.
+        let can_direct_copies =
+            late && queue == crate::queues::GRAPHICS && !self.has_flights(crate::queues::COMPUTE, 0);
+        let (early_readback, early_sent_pieces) =
+            if crate::perf_flags::opt_copy_batch() && crate::perf_flags::early_copy_kick() {
+                self.early_copy_send(this_submission, can_direct_copies)
+            } else {
+                (Vec::new(), false)
+            };
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -10402,7 +10752,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, can_direct_copies, early_readback, early_sent_pieces);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -14173,7 +14523,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             #[cfg(not(feature = "diagnostics"))]
-            crate::rt::profile_report(self.line_frames as f64);
+            crate::rt::profile_report(line_frames);
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();

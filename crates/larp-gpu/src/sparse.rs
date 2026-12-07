@@ -469,6 +469,11 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Whether tile map/unmap operations are currently queued for [`send`].
+pub(crate) fn pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
