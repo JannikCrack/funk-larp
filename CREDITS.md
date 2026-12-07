@@ -1,0 +1,40 @@
+# Credits & Attribution (funk-larp)
+
+**funk-larp** is a modified fork of **larp**, released under the **GNU General Public License v3.0 or later** (`LICENSE`).
+**No copyrighted game files, game code, or game assets are included in this repository or its releases.**
+
+FUNK stands on the shoulders of an extraordinary open-source community. Every upstream project and contributor whose code or ideas are included is credited below:
+
+## Upstream Base
+- **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)) — the original Xbox Series compatibility layer on Windows.
+- **larp (Community Enhanced Fork)** ([gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)) — base tree (`v1.2.3`), D3D12.X translation, shader translator, DirectStorage cache, DualSense/SDL3, Streamline/NGX DLSS & FSR integration, and community fixes by all upstream contributors.
+
+## Ported Community Forks & Patches (GPL-3.0-or-later)
+- **larp-dilih (`DropItLikeItsHot` v1.2.3)** ([RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)) — ParkerMcI and contributors:
+  - Whole-wave shader rules for deferred lighting (`f0c91b4d2578f5bf`) and 64-lane RT local shadows trace (`eb9a057a81d18c42`), `OPT_PASSES`, and `LARP_SHADER_SAVE_ONLY` (community shadow patch via `nullpaste.org/rAgI_uV_eEkj`).
+  - Verified runtime downloader `scripts/get-runtime.ps1` (PR #198 by `c0ldpiston`).
+  - Curated & benchmarked ports of `GIMZZY v3`, `cnf-extras`, and `ZerefDragnee1l` DLSS NaN/Inf guard.
+- **GIMZZY larp v3.0.0** (`COPYRIGHT-GIMZZY.txt`, GPL-3.0-or-later):
+  - Thread priority preservation (`LARP_RECORD_SIDE`), Windows wake-up priority boost (`LARP_PRIORITY_BOOST=keep`), console FTZ/DAZ denormal float flushing (`LARP_DENORMALS=flush`), bulk E-core pool helper (`LARP_BULK_CORES`), and `LARP_FIRST_DRAW`.
+  - Write-combined heap page retention (`LARP_WC_KEEP`), small-block heap retention (`LARP_HEAPL_KEEP`), `LARP_MEMORY_SAVER` (credited by GIMZZY to **StarRock**, GPL-3.0), and shared-mode WASAPI audio buffer sizing (`LARP_AUDIO_DEVICE_MS`).
+  - Ray-tracing structure cache (`LARP_RT_STRUCT_CACHE`), native f16 shader narrowing (`LARP_F16_NATIVE`), 16-bit pixel interpolation high-half fix (`LARP_INTERP_HIGH_HALF`), DLSS-G motion flag overrides (`LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED`), and `LARP_CARD_RESERVE_MB`.
+- **cnf-extras** (public GPL-3.0-or-later package):
+  - Standing copy slabs (`LARP_COPY_SLABS`) and single-maker serialization (`LARP_ONE_MAKER`), buffer-ahead worker (`LARP_BUFFER_AHEAD`), heap-ahead worker (`LARP_HEAP_AHEAD`), timed/sliced card waits (`LARP_CARD_WAIT`), stall watchdog feeder (`LARP_FEED_ON_STALL`), view-finish guard (`LARP_VIEW_FINISH_GUARD`), and record-set overflow guard (`LARP_RECSET_GUARD`).
+- **ZerefDragnee1l** — DLSS NGX NaN/Inf input sanitization guard (`3c88d8940`, `1fd05bbf0`).
+- **Whiplash** — GPU shader optimization switches (`LARP_NV_FAST_FLOAT`, `LARP_MEMORY_FAST_FAULT`, `LARP_BVH_SAME_PAGE`, `LARP_MEMORY_WATERFALL`, `LARP_MESH_DYNAMIC_COUNTS`, `LARP_OPT_CFG_MERGE`).
+- **Darner** ([TrustNo1/Darner](https://github.com/TrustNo1/Darner), PR #483 by `theforgotten669`, GPL-3.0) — zero-shader-recompile screen-effect strips (`LARP_NO_VIGNETTE`, `LARP_NO_SCREEN_GRADIENT`, `LARP_NO_SCREEN_OVERLAY`, `LARP_NO_DOF`) and `vi_patch` toggles.
+- **Kelvaroq** — host physical RAM floor (`LARP_HOST_RAM_FLOOR_MB`).
+- **aptenstudio** (`3782be1c2`), **hederbrian**, **smacket**, **eyyun**, **vanya890**, **ExzoTikStyle**, **P2xe1**, **Pavan Rikhi**, **sov87** — upstream fixes included in the `v1.2.3` base.
+
+## FUNK Custom Engineering
+- Hybrid topology scheduler (`cores = hybrid` / auto-promotion under `cores = fast` for `<14` P-thread Intel hybrid CPUs like Core Ultra 7 265KF / 285K while preserving `BindFast` on 16-P-thread Intel i9 & dual-CCD Ryzen 9 X3D and `Free` on uniform CPUs).
+- Static load-time Zen 2 ISA patcher (`clzero`, `monitorx`/`mwaitx`, SSE4a `insertq` on non-AMD CPUs; automatic no-op on AMD Ryzen).
+- Sub-millisecond hybrid sleep+spin frame pacer (`sleep_precise`), commit-guard recovery hysteresis, `mimalloc` commit purging, Blackwell decoupled BVH 16B loads (`LARP_BVH_VEC16`), opt-in `LARP_REFLEX_SLEEP=0`, startup gameplay hot-set pipeline pre-warmer, quad-variant fallback, `LARP_PIPELINE_DROP_MS`, live F10 color grading presets/sliders with Streamline HUD-less exclusion, and 5x/6x RTX 50-series MFG support.
+
+## Third-Party Runtimes (Downloaded Separately via `setup-runtime.cmd`)
+FUNK releases do not bundle unlicensed third-party binaries. `scripts/get-runtime.ps1` downloads official, signature/SHA-256-verified files directly from upstream:
+- **Microsoft Direct3D 12 Agility SDK** (Microsoft Corporation, signed)
+- **SDL 3** (libsdl.org, zlib license, SHA-256 pinned)
+- **AMD FidelityFX SDK 2.4.0** (Advanced Micro Devices, signed & SHA-256 pinned)
+- **NVIDIA DLSS SDK 310.9.16** (NVIDIA Corporation, signed & SHA-256 pinned)
+- **mimalloc** (Microsoft, MIT license, compiled from crates.io)
