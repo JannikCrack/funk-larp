@@ -66,10 +66,23 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Exact CFG clean-up (empty trampoline threading, single-predecessor block
+/// fusion) and shallow cross-block [`REUSE`] cap for cheap 1-cycle ops in
+/// large shaders (`> 256` blocks). Controlled by `LARP_OPT_CFG_MERGE` (default
+/// ON, opt-out `=0`) or bit `128` of `LARP_SHADER_OPT`.
+pub const CFG_MERGE: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+/// Block count above which [`CFG_MERGE`] caps cross-block [`REUSE`] of cheap
+/// 1-cycle ALU/cast/handle values to avoid register-pressure live-range blowup
+/// in large ray-tracing shaders.
+const CHEAP_REUSE_BLOCK_THRESHOLD: usize = 256;
+/// Maximum dominator-tree depth delta for cross-block [`REUSE`] of cheap
+/// values when the [`CHEAP_REUSE_BLOCK_THRESHOLD`] cap is active.
+const CHEAP_REUSE_MAX_DEPTH: u32 = 2;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -303,6 +316,32 @@ impl InstSet {
             self.len = 0;
         }
     }
+
+    /// Replaces `old` (currently stored with `hash`) by `new` in place.
+    fn replace(&mut self, hash: u64, old: u32, new: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let cur = self.slots[idx].1;
+            debug_assert_ne!(cur, EMPTY_SLOT, "InstSet::replace of absent entry");
+            if cur == EMPTY_SLOT {
+                return;
+            }
+            if cur == old {
+                self.slots[idx].1 = new;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+enum KnownUndo {
+    Remove(u64, u32),
+    Restore(u64, u32, u32),
 }
 
 /// Precomputed per-function flags for [`Module::merge`]'s [`FIXED`] pass so
@@ -457,14 +496,22 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    self.merge(passes)
+                } else {
+                    false
+                };
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                }
+                if passes & CFG_MERGE != 0 {
+                    changed |= self.thread_trampolines();
+                    changed |= self.fuse_single_pred();
                 }
                 if !changed {
                     break;
@@ -473,6 +520,16 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & CFG_MERGE != 0 {
+            // Dead-code elimination can empty blocks whose only instructions
+            // were dead register copies; collapse newly empty trampolines and
+            // newly single-predecessor chains cleanly as well.
+            let threaded = self.thread_trampolines();
+            let fused = self.fuse_single_pred();
+            if (threaded || fused) && passes & DEAD != 0 {
+                self.drop_dead();
+            }
         }
     }
 
@@ -976,6 +1033,30 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// Whether `i` is a cheap 1-cycle ALU, cast, extract, or descriptor-handle
+    /// operation whose cross-block [`REUSE`] live range [`CFG_MERGE`] caps in
+    /// large shaders (`> 256` blocks) to avoid register spilling. Expensive
+    /// pure ops (`cbufferLoadLegacy`, `getDimensions`, divisions/remainders,
+    /// math calls, constant loads) always remain globally reusable.
+    fn is_cheap_reuse(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                matches!(
+                    name,
+                    "createHandle"
+                        | "createHandleFromBinding"
+                        | "createHandleFromHeap"
+                        | "annotateHandle"
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -984,6 +1065,8 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let cap_cheap_reuse =
+            passes & CFG_MERGE != 0 && tree.order.len() > CHEAP_REUSE_BLOCK_THRESHOLD;
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1026,23 +1109,27 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
-        let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_undo: Vec<KnownUndo> = Vec::new();
+        let mut def_depth = vec![0u32; self.insts.len()];
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
-            Enter(usize),
+            Enter(usize, u32),
             Leave(usize, usize, usize),
         }
-        let mut steps = vec![Step::Enter(0)];
+        let mut steps = vec![Step::Enter(0, 0)];
         while let Some(step) = steps.pop() {
-            let b = match step {
-                Step::Enter(b) => b,
+            let (b, depth) = match step {
+                Step::Enter(b, depth) => (b, depth),
                 Step::Leave(known_mark, bits_mark, cmp_mark) => {
-                    for (hash, idx) in known_undo.drain(known_mark..) {
-                        known.remove(hash, idx);
+                    for undo in known_undo.drain(known_mark..).rev() {
+                        match undo {
+                            KnownUndo::Remove(hash, idx) => known.remove(hash, idx),
+                            KnownUndo::Restore(hash, cur, prev) => known.replace(hash, cur, prev),
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1142,12 +1229,31 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
+                        Lookup::Hit(V::Inst(first)) => {
+                            let shallow = !cap_cheap_reuse
+                                || !self.is_cheap_reuse(i)
+                                || depth.saturating_sub(def_depth[first as usize])
+                                    <= CHEAP_REUSE_MAX_DEPTH;
+                            if shallow {
+                                repl[i as usize] = Some(V::Inst(first));
+                                changed = true;
+                                continue;
+                            }
+                            if let Some(hash) = inst_key_hash(&self.insts, &self.types, i) {
+                                known.replace(hash, first, i);
+                                def_depth[i as usize] = depth;
+                                known_undo.push(KnownUndo::Restore(hash, i, first));
+                            }
+                        }
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                        Lookup::Inserted(hash) => {
+                            def_depth[i as usize] = depth;
+                            known_undo.push(KnownUndo::Remove(hash, i));
+                        }
                         Lookup::Unkeyable => {}
                     }
                 }
@@ -1174,7 +1280,7 @@ impl Module {
             }
             steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+                steps.push(Step::Enter(c, depth + 1));
             }
         }
         if !changed {
@@ -1195,6 +1301,243 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`CFG_MERGE`]: bypasses empty trampoline blocks (`phis` and `body`
+    /// empty, ending in `Term::Br(target)` with `target != b`), updating
+    /// `target`'s PHIs while preserving critical-edge blocks whenever
+    /// threading would create duplicate predecessor entries in a PHI.
+    fn thread_trampolines(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n <= 1 {
+            return false;
+        }
+        let mut any_changed = false;
+        for _ in 0..n {
+            let mut reached = self.reached();
+            let mut preds = vec![Vec::new(); n];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &s in successors(blk.term).iter() {
+                    preds[s].push(b);
+                }
+            }
+            let mut round_changed = false;
+            for b in 1..n {
+                if !reached[b] || preds[b].is_empty() {
+                    continue;
+                }
+                let blk = &self.blocks[b];
+                if !blk.phis.is_empty() || !blk.body.is_empty() {
+                    continue;
+                }
+                let Some(Term::Br(target)) = blk.term else {
+                    continue;
+                };
+                if target == b {
+                    continue;
+                }
+                let mut unique_preds: Vec<usize> = Vec::new();
+                for &p in &preds[b] {
+                    if !unique_preds.contains(&p) {
+                        unique_preds.push(p);
+                    }
+                }
+                let has_phis = !self.blocks[target].phis.is_empty();
+                let eligible: Vec<usize> = if !has_phis {
+                    unique_preds
+                } else {
+                    // Verify every PHI in `target` carries an incoming entry
+                    // for `b`, and skip any predecessor that already branches
+                    // to `target` or has both CondBr arms pointing at `b`.
+                    let all_have_b = self.blocks[target].phis.iter().all(|&phi| {
+                        matches!(
+                            &self.insts[phi as usize].op,
+                            Op::Phi(inc) if inc.iter().any(|&(_, from)| from == b)
+                        )
+                    });
+                    if !all_have_b {
+                        continue;
+                    }
+                    unique_preds
+                        .into_iter()
+                        .filter(|&p| {
+                            !preds[target].contains(&p)
+                                && preds[b].iter().filter(|&&x| x == p).count() == 1
+                        })
+                        .collect()
+                };
+                if eligible.is_empty() {
+                    continue;
+                }
+                for &p in &eligible {
+                    let old_term = self.blocks[p].term;
+                    let new_term = match old_term {
+                        Some(Term::Br(x)) if x == b => Some(Term::Br(target)),
+                        Some(Term::CondBr(c, t, f)) => {
+                            let nt = if t == b { target } else { t };
+                            let nf = if f == b { target } else { f };
+                            if nt == nf && !has_phis {
+                                Some(Term::Br(nt))
+                            } else {
+                                Some(Term::CondBr(c, nt, nf))
+                            }
+                        }
+                        other => other,
+                    };
+                    for &os in successors(old_term).iter() {
+                        if let Some(pos) = preds[os].iter().position(|&x| x == p) {
+                            preds[os].remove(pos);
+                        }
+                    }
+                    self.blocks[p].term = new_term;
+                    for &ns in successors(new_term).iter() {
+                        preds[ns].push(p);
+                    }
+                }
+                let b_gone = preds[b].is_empty();
+                if b_gone {
+                    reached[b] = false;
+                    if let Some(pos) = preds[target].iter().position(|&x| x == b) {
+                        preds[target].remove(pos);
+                    }
+                }
+                if has_phis {
+                    for k in 0..self.blocks[target].phis.len() {
+                        let phi = self.blocks[target].phis[k];
+                        if let Op::Phi(inc) = &mut self.insts[phi as usize].op
+                            && let Some(&(val, _)) = inc.iter().find(|&&(_, from)| from == b)
+                        {
+                            if b_gone {
+                                inc.retain(|&(_, from)| from != b);
+                            }
+                            for &p in &eligible {
+                                inc.push((val, p));
+                            }
+                        }
+                    }
+                }
+                round_changed = true;
+                any_changed = true;
+            }
+            if !round_changed {
+                break;
+            }
+        }
+        if any_changed {
+            let reached = self.reached();
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for (_, blk) in blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+                for &p in &blk.phis {
+                    if let Op::Phi(incoming) = &mut insts[p as usize].op {
+                        incoming.retain(|&(_, from)| reached[from]);
+                    }
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// [`CFG_MERGE`]: fuses each reachable block `b` ending in `Term::Br(succ)`
+    /// with `succ` when `succ` is not the entry block, `succ != b`, and `b` is
+    /// `succ`'s sole reachable predecessor edge. Single-entry PHIs in `succ`
+    /// resolve to their incoming value from `b`, and PHI incoming-block labels
+    /// in `succ`'s successors are rewritten from `succ` to `b`.
+    fn fuse_single_pred(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n <= 1 {
+            return false;
+        }
+        let mut reached = self.reached();
+        let mut preds = vec![Vec::new(); n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut absorbed = vec![false; n];
+        let mut any_changed = false;
+        let mut any_phi = false;
+        for b in 0..n {
+            if !reached[b] || absorbed[b] {
+                continue;
+            }
+            while let Some(Term::Br(succ)) = self.blocks[b].term {
+                if succ == 0
+                    || succ == b
+                    || absorbed[succ]
+                    || !reached[succ]
+                    || preds[succ].len() != 1
+                    || preds[succ][0] != b
+                {
+                    break;
+                }
+                let phis_ok = self.blocks[succ].phis.iter().all(|&p| {
+                    matches!(
+                        &self.insts[p as usize].op,
+                        Op::Phi(inc) if inc.iter().any(|&(_, from)| from == b)
+                    )
+                });
+                if !phis_ok {
+                    break;
+                }
+                let succ_phis = std::mem::take(&mut self.blocks[succ].phis);
+                for p in succ_phis {
+                    if let Op::Phi(inc) = &self.insts[p as usize].op
+                        && let Some(&(v, _)) = inc.iter().find(|&&(_, from)| from == b)
+                    {
+                        repl[p as usize] = Some(v);
+                        any_phi = true;
+                    }
+                }
+                let mut tail = std::mem::take(&mut self.blocks[succ].body);
+                self.blocks[b].body.append(&mut tail);
+                let next_term = self.blocks[succ].term.replace(Term::Ret);
+                self.blocks[b].term = next_term;
+                absorbed[succ] = true;
+                reached[succ] = false;
+                preds[succ].clear();
+                let succs = successors(next_term);
+                for (idx, &s) in succs.iter().enumerate() {
+                    if let Some(pos) = preds[s].iter().position(|&x| x == succ) {
+                        preds[s][pos] = b;
+                    }
+                    if !succs[..idx].contains(&s) {
+                        for k in 0..self.blocks[s].phis.len() {
+                            let phi = self.blocks[s].phis[k];
+                            if let Op::Phi(inc) = &mut self.insts[phi as usize].op {
+                                for (_, from) in inc.iter_mut() {
+                                    if *from == succ {
+                                        *from = b;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                any_changed = true;
+            }
+        }
+        if any_phi {
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+        }
+        any_changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken

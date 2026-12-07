@@ -194,7 +194,13 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let mut passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        if !switches::opt_cfg_merge() {
+            passes &= !bitcode::opt::CFG_MERGE;
+        }
+        passes
+    })
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

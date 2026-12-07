@@ -301,11 +301,53 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        // The second half's look ends in a block of its own.
-        let wide_end = self.cur;
-        self.s.m.terminate(wide_end, Term::Br(join));
+        let mut wide_branches: Vec<(Vec<V>, usize)> = Vec::new();
+        if let NodeAt::Memory {
+            handle,
+            byte,
+            low,
+            ..
+        } = at
+            && crate::emit::switches::bvh_same_page()
+        {
+            // Fast path: 64-byte-aligned BOX32 node fits inside one 64 KiB page
+            // whenever (low & 0xFFFF) < 0xFFC0, skipping the second directory
+            // lookup for bytes 64..127 when all active lanes agree.
+            let k64k = self.s.m.i32(0xFFFF);
+            let within = self.s.m.bin(wide_block, Bin::And, low, k64k);
+            let limit = self.s.m.i32(0xFFC0);
+            let same_page = self.s.m.cmp(wide_block, pred::IULT, within, limit);
+            let all_same = self.s.op(
+                wide_block,
+                "waveAllTrue",
+                Attr::NoUnwind,
+                self.s.t.i1,
+                114,
+                &[same_page],
+            );
+            let (fast_block, slow_block) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s
+                .m
+                .terminate(wide_block, Term::CondBr(all_same, fast_block, slow_block));
+
+            for (blk, src_at) in [
+                (fast_block, NodeAt::Buffer { handle, byte }),
+                (slow_block, at),
+            ] {
+                self.cur = blk;
+                let words = self.bvh_node_words(src_at, None, 16, 24);
+                let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+                let end = self.cur;
+                self.s.m.terminate(end, Term::Br(join));
+                wide_branches.push((floats, end));
+            }
+        } else {
+            let words = self.bvh_node_words(at, None, 16, 24);
+            let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+            let wide_end = self.cur;
+            self.s.m.terminate(wide_end, Term::Br(join));
+            wide_branches.push((floats, wide_end));
+        }
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
@@ -333,9 +375,12 @@ impl<'a> Lower<'a> {
         let mut coords = Vec::with_capacity(24);
         for n in 0..24 {
             let phi = self.s.m.phi(join, f32t);
-            self.s
-                .m
-                .set_phi(phi, vec![(floats[n], wide_end), (halves[n], half_block)]);
+            let mut incoming: Vec<(V, usize)> = wide_branches
+                .iter()
+                .map(|(floats, end)| (floats[n], *end))
+                .collect();
+            incoming.push((halves[n], half_block));
+            self.s.m.set_phi(phi, incoming);
             coords.push(phi);
         }
         // The inverse direction held finite: an infinite inverse (a
