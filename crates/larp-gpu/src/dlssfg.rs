@@ -800,6 +800,18 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+// Previous valid title camera for the Streamline path only.
+static STREAMLINE_VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+fn skodar_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SKODAR_CAMERA").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
+        tracing::info!(on, "Streamline: title camera reprojection (experimental)");
+        on
+    })
+}
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1962,6 +1974,7 @@ mod give_up_tests {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
+    *held(&STREAMLINE_VIEW) = None;
     {
         let mut pending = held(&PENDING);
         pending.clear();
@@ -2535,6 +2548,7 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+    camera: Option<(View, View)>,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
 }
@@ -2622,7 +2636,10 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let submitted = held(&SUBMITTED).take();
+    // Take history up front: every early return invalidates it.
+    let previous = held(&STREAMLINE_VIEW).take();
+    let inputs = submitted?;
     if !enabled {
         return None;
     }
@@ -2638,6 +2655,18 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let camera = if skodar_camera() {
+        let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+            NO_CAMERA.fetch_add(1, Relaxed);
+            return None;
+        };
+        static LOG_CAMERA: Once = Once::new();
+        LOG_CAMERA.call_once(|| tracing::info!("Streamline: valid title camera acquired for reprojection"));
+        *held(&STREAMLINE_VIEW) = Some(view);
+        Some((view, if inputs.reset { view } else { previous.unwrap_or(view) }))
+    } else {
+        None
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2647,20 +2676,53 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         projection,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: inputs.reset || (camera.is_some() && previous.is_none()),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
+        camera,
         keep: Box::new(inputs.copies.clone()),
     })
 }
 
 impl ForStreamline {
-    /// Leave camera motion to the title's vectors, as in Darner. Using the
-    /// title's clip-to-clip transforms here produced ghosting on object edges.
+    /// Experimental title-camera reprojection; LARP_SKODAR_CAMERA=0 restores
+    /// the original identity path for controlled A/B comparisons.
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        if let Some((view, before)) = self.camera {
+            let before = if self.reset || reset_history { view } else { before };
+            let [right, up, forward, position] = view.axes();
+            return abi::Constants {
+                base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+                camera_view_to_clip: single(&view.to_clip),
+                clip_to_camera_view: single(&view.from_clip),
+                clip_to_lens_clip: identity,
+                clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),
+                prev_clip_to_clip: single(&before.clip_to_clip_of(&view)),
+                jitter_offset: self.jitter,
+                mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+                camera_pinhole_offset: [0.0, 0.0],
+                camera_pos: position,
+                camera_up: up,
+                camera_right: right,
+                camera_fwd: forward,
+                camera_near: view.near,
+                camera_far: view.far,
+                camera_fov: view.fov,
+                camera_aspect_ratio: view.aspect,
+                motion_vectors_invalid_value: 0.0,
+                depth_inverted: abi::boolean(self.depth_inverted),
+                camera_motion_included: abi::boolean(slfg_flag(SLFG_CAMERA, 1) != 0),
+                motion_vectors_3d: abi::FALSE,
+                reset: abi::boolean(self.reset || reset_history),
+                orthographic_projection: abi::FALSE,
+                motion_vectors_dilated: abi::boolean(slfg_flag(SLFG_DILATED, 0) != 0),
+                motion_vectors_jittered: abi::boolean(slfg_flag(SLFG_JITTERED, u8::from(self.vectors_jittered)) != 0),
+                min_relative_linear_depth_object_separation: 40.0,
+            };
+        }
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: self.projection.to_clip,
