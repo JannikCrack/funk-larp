@@ -1,3 +1,11 @@
+# FUNK RTX 20/30 Edition — community beta
+
+Experimental independent fork of FUNK 1.3.1, aimed at RTX 20/30 (Turing/Ampere). Download the Windows ZIP from [Releases](https://github.com/JannikCrack/funk-larp/releases), extract and run **Play.cmd**. First run automatically sets up missing official runtimes and offers the optional official external MFG-Unlocker download on detected RTX 20/30; no manual DLL placement is required. No game files are included. **Use your own legally acquired files.** [Complete changes, installation, limitations and credits](CHANGELOG-AMPERE.md). [Full credits](CREDITS.md).
+
+Previous fork code build #19 was tested on one RTX 3080; higher FG multipliers showed artifacts. The new distribution/automatic setup is a beta, not a guarantee of compatibility or artifact-free output. NVIDIA does not officially support DLSS FG on RTX 20/30. Safe FSR fallback is provided. Original upstream documentation follows.
+
+---
+
 # funk-larp — Smoothness & Hybrid-CPU Fork of `larp`
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
