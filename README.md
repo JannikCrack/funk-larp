@@ -43,9 +43,11 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 - **Blackwell / NVIDIA shader tuning**: `LARP_BVH_VEC16` (16B BVH loads decoupled from AMD waterfall loops), `LARP_NV_FAST_FLOAT`, `LARP_MEMORY_FAST_FAULT`, `LARP_BVH_SAME_PAGE`, `LARP_MESH_DYNAMIC_COUNTS`, `LARP_OPT_CFG_MERGE`.
 - **DLSS NaN/Inf guard** (`ZerefDragnee1l`): prevents pink/white blob glitches.
 - **Zero-recompile screen-effect toggles** (vignette, aim vignette, dark edges, DoF) + live F10 color grading + RTX 50-series 2×–6× MFG & Streamline HUD-less exclusion.
-- **Flicker-free Ray Tracing, Shadows & Geometry (`v1.3.0`)**:
-  - Full stock global `uav_barrier()` before and after `BuildRaytracingAccelerationStructure` (fixes `v1.2.0`/`v1.2.1` flashing trees, props, and RT shadow/GI flicker caused by omitted transient scratch barriers), with `rt_fast_build = off` and experimental copy-queue flags opt-in only.
-  - Upstream **LarpCity `v1.2.5` + `v1.2.6`** anti-flicker fixes: sparse tile unmaps ordered after copy-queue writes (`#2378`), enhanced barrier sync/access scope validation (`#2389`), Streamline FG reprojection/history resets (`#590`), lock-free readbacks seqlock fix (`#1774`), and full block scan when sizing packed RT index buffers (`#2282`).
+- **Flicker-free Ray Tracing, Mesh Shaders & Geometry (`v1.3.0`)**:
+  - **NVIDIA mesh-shader stale user-data fix** (`LarpCity PR #2811`, approved): works around an NVIDIA RTX 20–50 driver bug where mesh-shader pixel programs read stale user-data rows from older draws, fixing disappearing/flickering trees, popping props, and flashing black/white objects & textures.
+  - **RDNA2 ISA & tiled shadow shader fixes** (`LarpCity PR #2095` & `PR #2586`): fixes `v_interp_*_f16` `omod`/`clamp`/high-half lowering, bitwise `abs`/`neg`, `v_cvt_rpi_i32_f32` rounding, `image_get_lod`, and puts all 10 tiled shadow + hair shadow shaders into exact `LanePairs` on 32-lane NVIDIA.
+  - Full stock global `uav_barrier()` before and after `BuildRaytracingAccelerationStructure`, with `rt_fast_build = off` and experimental copy-queue flags opt-in only.
+  - Upstream **LarpCity `v1.2.6-rc.1`** stability fixes: sparse tile unmaps ordered after copy-queue writes (`#2378`), enhanced barrier sync/access validation (`#2389`), Streamline FG reprojection/history resets (`#590`), lock-free readbacks seqlock fix (`#1774`), full block scan when sizing packed RT index buffers (`#2282`), held fence ref safety (`#3033`), and spatial audio COM fallback (`#3179`).
   - Complete `bin\shader-replace\` bundle (86 `.dxil` + 64 `.views` + 5 `.interface`) fixing reflective indoor floors and enabling full host DXR.
 - **Opt-in Native Ultrawide Support**: native `2560x1080` (21:9), `3440x1440` (21:9), `3840x1600` (21:9), and `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
 - **Opt-in experiments** in `options.ini` / env: `rt_fast_build` (`off`/`tlas`/`dynamic`/`all`), `f16_native`, `interp_high_half`, `LARP_DIRECT_COPY_KB`, `LARP_EARLY_COPY_KICK`.
@@ -86,12 +88,10 @@ frame_rate = 40
 upscaler = dlss
 upscaler_mode = quality
 frame_generation = 2x
-bvh_quality = low
-rt_directional_shadows = medium
+rt_directional_shadows = default
 rt_local_shadows = low
-shadow_soft_shadows = low
 ```
-*(Tip: on 32 GB RAM PCs, set your Windows pagefile to **16384–32768 MB** so commit limit reaches ~48 GB+ and Windows never trims active working sets.)*
+*(Keep `rt_directional_shadows` / **Ray-traced sun shadows** on `default` or `low` so backlit hair stays normal instead of glowing. On 32 GB RAM PCs, set your Windows pagefile to **16384–32768 MB** so commit limit reaches ~48 GB+ and Windows never trims active working sets.)*
 
 ---
 
