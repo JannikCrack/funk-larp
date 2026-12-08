@@ -155,6 +155,71 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+/// Last foreground title window seen by `handle_window_message`, used by the
+/// 8 ms poll thread to post `WM_APP_SYNC_CURSOR` when the map, F10 menu, or
+/// active controller/KB+M state transitions without requiring a mouse jiggle.
+static LAST_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// True once a real controller has been used in `Auto` mode until the user
+/// clicks the game window to take back KB+M capture. While true, mouse motion
+/// never steals the camera and the OS cursor stays hidden inside the client area.
+static PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Signals the 8 ms poll to nudge the window thread to sync cursor/capture.
+static PAD_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
+/// True if the mouse moved on the currently open world map while in pad mode
+/// (so controller-only map usage never pops up the Windows cursor, while moving
+/// the mouse on the map still lets you point/click and hides immediately on close).
+static MAP_MOUSE_USED: AtomicBool = AtomicBool::new(false);
+/// Previous map/menu state seen by `sync_cursor_poll` for edge-triggered sync.
+static PREV_MAP_OPEN: AtomicBool = AtomicBool::new(false);
+static PREV_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Private window message posted to the title's UI thread to synchronize cursor
+/// visibility and mouse capture after map/menu/controller transitions.
+#[cfg(windows)]
+const WM_APP_SYNC_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x4D;
+
+/// Called from the input poll whenever a real controller registers input
+/// (`pad.pressed()`). In `Auto` mode this switches cursor/camera ownership to
+/// the controller so the OS cursor hides cleanly and stray mouse movement never
+/// turns the camera.
+pub(super) fn note_pad_activity() {
+    let was = PAD_ACTIVE.swap(true, Ordering::Relaxed);
+    if !was || CAPTURED.load(Ordering::Relaxed) || MAP_RELEASED.load(Ordering::Relaxed) {
+        PAD_SYNC_NEEDED.store(true, Ordering::Release);
+    }
+}
+
+/// Called every 8 ms on the input poll thread so map close, F10 menu close, and
+/// controller takeover synchronize cursor visibility / capture immediately
+/// without waiting for the user to jiggle the mouse.
+#[cfg(windows)]
+pub(super) fn sync_cursor_poll() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let map_open = crate::mapmouse::is_map_active();
+    let menu_open = crate::settings::is_open();
+    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+
+    let map_changed = PREV_MAP_OPEN.swap(map_open, Ordering::Relaxed) != map_open;
+    let menu_changed = PREV_MENU_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open;
+    let pad_sync = PAD_SYNC_NEEDED.swap(false, Ordering::AcqRel);
+    let pending_restore = !map_open
+        && !menu_open
+        && (MAP_RELEASED.load(Ordering::Relaxed)
+            || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN);
+    let need_sync = map_changed || menu_changed || pad_sync || pending_restore;
+    if !need_sync {
+        return;
+    }
+    let raw = LAST_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` is the live title HWND recorded by `handle_window_message`;
+        // `PostMessageW` is thread-safe and non-blocking.
+        unsafe {
+            let _ = PostMessageW(raw as windows_sys::Win32::Foundation::HWND, WM_APP_SYNC_CURSOR, 0, 0);
+        }
+    }
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2171,6 +2236,41 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// Immediately hides or restores the Windows cursor on the title window's UI
+/// thread when the window is foreground and the pointer currently lies inside
+/// its client area (never touching non-client borders or other monitors).
+#[cfg(windows)]
+fn apply_client_cursor(hwnd: windows_sys::Win32::Foundation::HWND, hide: bool) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if wm::GetForegroundWindow() != hwnd {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if wm::GetCursorPos(&mut pt) == 0
+            || ScreenToClient(hwnd, &mut pt) == 0
+            || wm::GetClientRect(hwnd, &mut rc) == 0
+        {
+            return;
+        }
+        let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+        if !inside {
+            return;
+        }
+        if hide {
+            wm::SetCursor(std::ptr::null_mut());
+        } else {
+            wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2183,14 +2283,29 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if !hwnd.is_null() {
+        LAST_HWND.store(hwnd as usize, Ordering::Release);
+    }
+
+    let menu_open = crate::settings::is_open();
+
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
-        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        if message == WM_APP_SYNC_CURSOR {
+            apply_client_cursor(hwnd, !menu_open);
             return true;
+        }
+        if !menu_open {
+            let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+            if should_hide_pad_cursor(message, lparam, foreground) {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+            if message == wm::WM_SETFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) != 0) {
+                apply_client_cursor(hwnd, true);
+            }
         }
         return false;
     }
@@ -2214,7 +2329,63 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    let menu_open = crate::settings::is_open();
+    if !on_map {
+        MAP_MOUSE_USED.store(false, Ordering::Relaxed);
+    }
+
+    let pad_active = controls_mode() == ControlsMode::Auto && PAD_ACTIVE.load(Ordering::Relaxed);
+    if pad_active {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+
+        if on_map {
+            let route = map_route(crate::mapmouse::wheel_only(), message);
+            if route.to_map {
+                if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN) {
+                    MAP_MOUSE_USED.store(true, Ordering::Relaxed);
+                }
+                crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                return false;
+            }
+        }
+
+        let want_hide = !menu_open && (!on_map || !MAP_MOUSE_USED.load(Ordering::Relaxed));
+        if message == WM_APP_SYNC_CURSOR {
+            apply_client_cursor(hwnd, want_hide);
+            return true;
+        }
+        if want_hide {
+            let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+            if should_hide_pad_cursor(message, lparam, foreground) {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+            if message == wm::WM_SETFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) != 0) {
+                apply_client_cursor(hwnd, true);
+            }
+        }
+        if message == wm::WM_LBUTTONDOWN
+            && !menu_open
+            && !on_map
+            && !REBIND_CAPTURING.load(Ordering::Relaxed)
+        {
+            // Explicit left-click in gameplay hands control back to KB+M capture.
+            PAD_ACTIVE.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            set_capture(hwnd, true);
+            return true;
+        }
+        if matches!(message, wm::WM_KILLFOCUS)
+            || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0)
+        {
+            crate::mapmouse::on_focus_lost();
+        }
+        return false;
+    }
+
     if menu_open {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -2235,12 +2406,19 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | WM_APP_SYNC_CURSOR)
         && !menu_open
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
+    }
+
+    if message == WM_APP_SYNC_CURSOR {
+        if menu_open || on_map {
+            apply_client_cursor(hwnd, false);
+        }
+        return true;
     }
 
     match message {
@@ -3962,6 +4140,9 @@ mod tests {
                 REGISTERED.store(self.registered, Ordering::Relaxed);
                 crate::settings::set_menu_open_for_test(self.menu_open);
                 MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAD_ACTIVE.store(false, Ordering::Relaxed);
+                PAD_SYNC_NEEDED.store(false, Ordering::Relaxed);
                 MOUSE_BUTTONS.store(0, Ordering::Relaxed);
                 RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             }
@@ -4025,5 +4206,24 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+
+        // Closing the map or F10 menu re-captures immediately via WM_APP_SYNC_CURSOR
+        // without requiring a mouse jiggle.
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        CAPTURED.store(false, Ordering::Relaxed);
+        PAD_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(handle_window_message(hwnd, WM_APP_SYNC_CURSOR, 0, 0));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Controller activity in Auto mode releases mouse capture so bumping the
+        // mouse cannot turn the camera, and an explicit left-click restores KB+M.
+        note_pad_activity();
+        assert!(PAD_ACTIVE.load(Ordering::Relaxed));
+        assert!(handle_window_message(hwnd, WM_APP_SYNC_CURSOR, 0, 0));
+        assert!(!mouse_captured());
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!PAD_ACTIVE.load(Ordering::Relaxed));
+        assert!(mouse_captured());
     }
 }
