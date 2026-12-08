@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// A script handle (ped, vehicle or blip) as the natives return it.
 pub type Handle = crate::coop_natives::Entity;
+/// A map blip id.
+pub type Blip = i32;
 
 /// What the local player looks like this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -57,20 +59,38 @@ pub trait CoopGame {
     fn acquire_ped(&mut self, model: u64, pos: [f32; 3], heading: f32) -> Option<Handle>;
     /// Give a ped from [`Self::acquire_ped`] back (the real game parks it where it was).
     fn release_ped(&mut self, ped: Handle);
-    /// `None` while vehicles cannot be spawned (VI: no synchronous create).
+    /// A vehicle to show the friend's car as (VI cannot create one
+    /// synchronously: the real game borrows a nearby car, or the local
+    /// player's own when they ride together). `None` = none right now.
     fn spawn_vehicle(&mut self, _model: u64, _pos: [f32; 3], _heading: f32) -> Option<Handle> {
         None
     }
     fn put_ped_in_vehicle(&mut self, _ped: Handle, _veh: Handle, _seat: i8) {}
+    /// Let go of a vehicle from [`Self::spawn_vehicle`] (the real game leaves it where it is).
     fn delete_vehicle(&mut self, _veh: Handle) {}
+    /// The local player's seat when `veh` is the vehicle the local player is in.
+    fn local_seat_in(&mut self, _veh: Handle) -> Option<i8> {
+        None
+    }
     /// `heading` in degrees.
     fn set_entity_transform(&mut self, entity: Handle, pos: [f32; 3], heading: f32);
     fn set_entity_velocity(&mut self, _entity: Handle, _vel: [f32; 3]) {}
     fn entity_exists(&mut self, entity: Handle) -> bool;
-    fn add_blip_for_entity(&mut self, _entity: Handle) -> Option<Handle> {
+    /// Where the entity is now; `None` = unknown (the ped is then placed every frame).
+    fn entity_pos(&mut self, _entity: Handle) -> Option<[f32; 3]> {
         None
     }
-    fn remove_blip(&mut self, _blip: Handle) {}
+    /// Walk (1.0), run (2.0) or sprint (3.0) the ped to `pos` with its own
+    /// animation. `false` = not supported (the ped is placed every frame).
+    fn walk_to(&mut self, _ped: Handle, _pos: [f32; 3], _move_blend: f32) -> bool {
+        false
+    }
+    fn stop_walking(&mut self, _ped: Handle) {}
+    fn add_blip(&mut self, _pos: [f32; 3]) -> Option<Blip> {
+        None
+    }
+    fn move_blip(&mut self, _blip: Blip, _pos: [f32; 3]) {}
+    fn remove_blip(&mut self, _blip: Blip) {}
     fn teleport_local(&mut self, pos: [f32; 3]);
     /// Whether the key is held now (default: `GetAsyncKeyState`).
     fn key_down(&mut self, vk: u8) -> bool {
@@ -375,13 +395,39 @@ const SMOOTH_RATE: f32 = 12.0;
 /// Never extrapolate further than this past the last packet.
 const MAX_EXTRAPOLATE: f32 = 0.5;
 
+/// On foot with walk tasks: place the ped outright when it is this far off.
+const WALK_SNAP: f32 = 4.0;
+/// Re-issue the walk task at most this often (s).
+const WALK_REISSUE: f32 = 0.25;
+/// Walk toward where the friend will be this far ahead (s).
+const WALK_LEAD: f32 = 0.75;
+
 #[derive(Default)]
 struct RemoteEntities {
     ped: Option<(Handle, u64)>,
+    /// Vehicle, the friend's model and seat it stands for.
     veh: Option<(Handle, u64, i8)>,
-    blip: Option<Handle>,
+    blip: Option<Blip>,
     shown_pos: [f32; 3],
     shown_heading: f32,
+    /// A walk task is running.
+    walking: bool,
+    walk_cooldown: f32,
+}
+
+/// Walk (1), run (2) or sprint (3) for a ground speed in m/s.
+fn move_blend(speed: f32) -> f32 {
+    if speed < 2.5 {
+        1.0
+    } else if speed < 5.0 {
+        2.0
+    } else {
+        3.0
+    }
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 impl RemoteEntities {
@@ -389,26 +435,29 @@ impl RemoteEntities {
         let target = extrapolate(st.pos, st.vel, age);
         let target_heading = heading_from_quat(st.rot_quat);
 
-        // The ped: (re)spawn when missing, gone, or the character changed.
+        // The ped: (re)acquire when missing, gone, or the character changed.
         let ped_ok = matches!(self.ped, Some((h, m)) if m == st.model_hash && game.entity_exists(h));
         if !ped_ok && st.model_hash != 0 {
             self.despawn(game);
             if let Some(h) = game.acquire_ped(st.model_hash, target, target_heading) {
                 self.ped = Some((h, st.model_hash));
-                self.blip = game.add_blip_for_entity(h);
                 self.shown_pos = target;
                 self.shown_heading = target_heading;
             }
         }
         let Some((ped, _)) = self.ped else { return };
+        if self.blip.is_none() {
+            self.blip = game.add_blip(target);
+        }
 
         // The vehicle: follow veh_hash/seat.
-        let seat = protocol::flags_seat(st.flags);
-        let want_veh = (st.flags & FLAG_IN_VEHICLE != 0 && st.veh_hash != 0).then_some((st.veh_hash, seat.unwrap_or(-1)));
+        let seat = protocol::flags_seat(st.flags).unwrap_or(-1);
+        let want_veh = (st.flags & FLAG_IN_VEHICLE != 0 && st.veh_hash != 0).then_some((st.veh_hash, seat));
         match (self.veh, want_veh) {
             (Some((h, m, s)), Some((wm, ws))) if m == wm && game.entity_exists(h) => {
                 if s != ws {
-                    game.put_ped_in_vehicle(ped, h, ws);
+                    let free = free_seat(game, h, ws);
+                    game.put_ped_in_vehicle(ped, h, free);
                     self.veh = Some((h, m, ws));
                 }
             }
@@ -418,33 +467,105 @@ impl RemoteEntities {
                     if game.entity_exists(h) {
                         game.delete_vehicle(h);
                     }
-                    // Put the ped back where the friend is now.
+                    // Out of the car, where the friend is now.
                     game.set_entity_transform(ped, target, target_heading);
                     self.shown_pos = target;
+                    self.walking = false;
                 }
                 if let Some((wm, ws)) = want
                     && let Some(h) = game.spawn_vehicle(wm, target, target_heading)
                 {
-                    game.put_ped_in_vehicle(ped, h, ws);
+                    if self.walking {
+                        game.stop_walking(ped);
+                        self.walking = false;
+                    }
+                    let free = free_seat(game, h, ws);
+                    game.put_ped_in_vehicle(ped, h, free);
                     self.veh = Some((h, wm, ws));
-                    self.shown_pos = target;
-                    self.shown_heading = target_heading;
+                    if game.local_seat_in(h).is_none() {
+                        self.shown_pos = target;
+                        self.shown_heading = target_heading;
+                    }
                 }
             }
         }
 
-        // Smooth toward the dead-reckoned target.
+        match self.veh {
+            Some((v, ..)) => {
+                // Shared car: whoever drives moves it.
+                let local = game.local_seat_in(v);
+                if local.is_none() || (seat == -1 && local != Some(-1)) {
+                    self.glide(game, v, target, target_heading, Some(st.vel), dt);
+                } else {
+                    self.shown_pos = target;
+                }
+            }
+            None => self.on_foot(game, ped, target, target_heading, st.vel, dt),
+        }
+        if let Some(b) = self.blip {
+            game.move_blip(b, self.shown_pos);
+        }
+    }
+
+    /// Place `e` every frame, smoothed toward the dead-reckoned target.
+    fn glide<G: CoopGame>(&mut self, game: &mut G, e: Handle, target: [f32; 3], heading: f32, vel: Option<[f32; 3]>, dt: f32) {
         self.shown_pos = smooth_pos(self.shown_pos, target, dt);
-        self.shown_heading = smooth_heading(self.shown_heading, target_heading, dt);
-        let mover = self.veh.map_or(ped, |(h, ..)| h);
-        game.set_entity_transform(mover, self.shown_pos, self.shown_heading);
-        game.set_entity_velocity(mover, st.vel);
+        self.shown_heading = smooth_heading(self.shown_heading, heading, dt);
+        game.set_entity_transform(e, self.shown_pos, self.shown_heading);
+        if let Some(vel) = vel {
+            game.set_entity_velocity(e, vel);
+        }
+    }
+
+    /// On foot: let the ped walk/run with its own animation and correct only
+    /// drift; fall back to [`Self::glide`] where walking is not available.
+    fn on_foot<G: CoopGame>(&mut self, game: &mut G, ped: Handle, target: [f32; 3], heading: f32, vel: [f32; 3], dt: f32) {
+        let Some(actual) = game.entity_pos(ped) else {
+            return self.glide(game, ped, target, heading, None, dt);
+        };
+        self.walk_cooldown -= dt;
+        let err = dist(actual, target);
+        if err > WALK_SNAP {
+            if self.walking {
+                game.stop_walking(ped);
+                self.walking = false;
+            }
+            game.set_entity_transform(ped, target, heading);
+            self.shown_pos = target;
+            self.shown_heading = heading;
+            return;
+        }
+        self.shown_pos = actual;
+        let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+        if speed > 0.4 || err > 0.75 {
+            if self.walk_cooldown <= 0.0 || !self.walking {
+                let lead = extrapolate(target, vel, WALK_LEAD.min(MAX_EXTRAPOLATE * 2.0));
+                if game.walk_to(ped, lead, move_blend(speed)) {
+                    self.walking = true;
+                    self.walk_cooldown = WALK_REISSUE;
+                } else {
+                    self.glide(game, ped, target, heading, None, dt);
+                }
+            }
+        } else if self.walking {
+            // Stopped: end the walk and face the friend's way.
+            game.stop_walking(ped);
+            self.walking = false;
+            self.shown_heading = heading;
+            game.set_entity_transform(ped, actual, heading);
+        } else if self.walk_cooldown <= 0.0 {
+            // Standing: keep turning to the friend's heading now and then.
+            self.walk_cooldown = WALK_REISSUE;
+            self.shown_heading = heading;
+            game.set_entity_transform(ped, actual, heading);
+        }
     }
 
     fn despawn<G: CoopGame>(&mut self, game: &mut G) {
         if let Some(b) = self.blip.take() {
             game.remove_blip(b);
         }
+        self.walking = false;
         // Vehicle first so the ped is not left sitting in it.
         if let Some((h, ..)) = self.veh.take()
             && game.entity_exists(h)
@@ -457,6 +578,12 @@ impl RemoteEntities {
             game.release_ped(h);
         }
     }
+}
+
+/// The friend's seat, moved to the next one when the local player sits there
+/// (both in one car).
+fn free_seat<G: CoopGame>(game: &mut G, veh: Handle, seat: i8) -> i8 {
+    if game.local_seat_in(veh) == Some(seat) { if seat == -1 { 0 } else { seat + 1 } } else { seat }
 }
 
 // ---------------------------------------------------------------- math
@@ -545,7 +672,28 @@ pub fn active() -> bool {
 /// with SET_ENTITY_HEADING, made undamageable while lent, and parked back
 /// where it was on release. The lend is written to `coop-lent.txt`, so a
 /// crash or a close mid-session is undone on the next co-op launch. Not
-/// available (no safe native): spawning vehicles, blips, walk animation.
+/// available: creating a car (one nearby is borrowed instead).
+/// Walk/run uses TASK_GO_TO_COORD_ANY_MEANS (`LARP_COOP_ANIM=0` turns it off).
+/// `GET_CLOSEST_VEHICLE` search radius (m) and flags (70: the value GTA V's
+/// scripts use for "any ordinary vehicle").
+const BORROW_RADIUS: f32 = 80.0;
+const BORROW_FLAGS: i32 = 70;
+/// Blip style keys the game's scripts pass to BLIP_ADD_* (NativeDB hash_args).
+const BLIP_STYLE_FRIENDLY: u32 = 0xFAAB_68A9;
+const BLIP_STYLE_OBJECTIVE: u32 = 0x1857_A152;
+static LAST_BORROW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_COOP_ANIM=0` turns walk/run tasks off (the ped is then placed every frame).
+fn walk_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COOP_ANIM").ok().as_deref() != Some("0"))
+}
+
+/// The local player's seat in their vehicle: driver (-1) or a passenger (0).
+fn local_seat(s: crate::coop_natives::Snapshot) -> i8 {
+    if crate::coop_natives::ped_in_seat(s.vehicle, -1) == s.ped { -1 } else { 0 }
+}
+
 pub struct NativeGame {
     pub snap: Option<crate::coop_natives::Snapshot>,
 }
@@ -596,6 +744,7 @@ static STALE: Mutex<Option<Option<Lent>>> = Mutex::new(None);
 
 fn put_back(ped: Handle, l: Lent) {
     use crate::coop_natives as n;
+    n::clear_tasks(ped);
     n::set_coords_no_offset(ped, l.parked);
     n::set_can_be_damaged(ped, l.damageable);
 }
@@ -635,8 +784,7 @@ impl CoopGame for NativeGame {
             vel: s.vel,
             model_hash: s.model,
             veh_hash: if in_veh { s.vehicle_model } else { 0 },
-            // No seat native yet: report driver.
-            seat: in_veh.then_some(-1),
+            seat: in_veh.then(|| local_seat(s)),
             aiming: false,
             sprinting: false,
         })
@@ -692,6 +840,94 @@ impl CoopGame for NativeGame {
         crate::coop_natives::exists(entity)
     }
 
+    fn entity_pos(&mut self, entity: Handle) -> Option<[f32; 3]> {
+        crate::coop_natives::exists(entity).then(|| crate::coop_natives::coords(entity))
+    }
+
+    fn walk_to(&mut self, ped: Handle, pos: [f32; 3], move_blend: f32) -> bool {
+        if !walk_enabled() {
+            return false;
+        }
+        crate::coop_natives::task_go_to(ped, pos, move_blend);
+        true
+    }
+
+    fn stop_walking(&mut self, ped: Handle) {
+        crate::coop_natives::clear_tasks(ped);
+    }
+
+    fn set_entity_velocity(&mut self, entity: Handle, vel: [f32; 3]) {
+        // Only called for the car the friend drives, so its physics carries on between packets.
+        crate::coop_natives::set_velocity(entity, vel);
+    }
+
+    fn spawn_vehicle(&mut self, model: u64, pos: [f32; 3], heading: f32) -> Option<Handle> {
+        use crate::coop_natives as n;
+        let s = self.snap?;
+        // Riding together: the friend sits in the local player's car.
+        if !s.vehicle.is_none() && n::exists(s.vehicle) && s.vehicle_model == model && dist(s.pos, pos) < 10.0 {
+            return Some(s.vehicle);
+        }
+        // Otherwise borrow a nearby car (at most one search a second).
+        let mut last = LAST_BORROW.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+        let usable = |v: Handle| !v.is_none() && v != s.vehicle && n::exists(v);
+        let found = [(pos, model), (s.pos, model), (pos, 0), (s.pos, 0)]
+            .into_iter()
+            .map(|(at, m)| n::closest_vehicle(at, BORROW_RADIUS, m, BORROW_FLAGS))
+            .find(|&v| usable(v))?;
+        n::set_coords(found, pos);
+        n::set_heading(found, heading.to_radians());
+        tracing::info!(
+            "coop: friend's car {model:#x} shown with borrowed car {found} (model {:#x})",
+            n::model(found)
+        );
+        Some(found)
+    }
+
+    fn put_ped_in_vehicle(&mut self, ped: Handle, veh: Handle, seat: i8) {
+        crate::coop_natives::set_ped_into_vehicle(ped, veh, i32::from(seat));
+    }
+
+    fn delete_vehicle(&mut self, veh: Handle) {
+        // Cannot delete what the game's scripts own: leave it where the friend left it.
+        tracing::info!("coop: friend left car {veh}");
+    }
+
+    fn local_seat_in(&mut self, veh: Handle) -> Option<i8> {
+        let s = self.snap?;
+        (!veh.is_none() && s.vehicle == veh).then(|| local_seat(s))
+    }
+
+    fn add_blip(&mut self, pos: [f32; 3]) -> Option<Blip> {
+        use crate::coop_natives as n;
+        let b = [BLIP_STYLE_FRIENDLY, BLIP_STYLE_OBJECTIVE].into_iter().find_map(|style| {
+            let b = n::blip_add_for_coords(style, pos);
+            (b != 0 && n::blip_exists(b)).then_some(b)
+        });
+        match b {
+            Some(b) => tracing::info!("coop: friend blip {b}"),
+            None => tracing::warn!("coop: no friend blip (BLIP_ADD_FOR_COORDS gave none)"),
+        }
+        // Do not retry every frame when it fails: -1 stands for "none".
+        Some(b.unwrap_or(-1))
+    }
+
+    fn move_blip(&mut self, blip: Blip, pos: [f32; 3]) {
+        if blip > 0 {
+            crate::coop_natives::set_blip_coords(blip, pos);
+        }
+    }
+
+    fn remove_blip(&mut self, blip: Blip) {
+        if blip > 0 && crate::coop_natives::blip_exists(blip) {
+            crate::coop_natives::remove_blip(blip);
+        }
+    }
+
     fn teleport_local(&mut self, pos: [f32; 3]) {
         use crate::coop_natives as n;
         let me = n::player_ped();
@@ -721,7 +957,13 @@ mod tests {
         me: Option<LocalPlayer>,
         next: u64,
         alive: HashMap<Handle, (&'static str, u64)>,
-        blips: HashSet<Handle>,
+        blips: HashSet<Blip>,
+        /// Walk tasks supported (entity_pos + walk_to), and the last one given.
+        walks: bool,
+        walk: Option<(Handle, [f32; 3], f32)>,
+        stops: u32,
+        /// The local player's vehicle and seat.
+        local_veh: Option<(Handle, i8)>,
         seats: HashMap<Handle, (Handle, i8)>,
         pos: HashMap<Handle, [f32; 3]>,
         teleported: Option<[f32; 3]>,
@@ -767,12 +1009,26 @@ mod tests {
         fn delete_vehicle(&mut self, e: Handle) {
             assert_eq!(self.alive.remove(&e).map(|a| a.0), Some("veh"), "double delete");
         }
-        fn add_blip_for_entity(&mut self, _: Handle) -> Option<Handle> {
-            let h = self.new_handle();
-            self.blips.insert(h);
-            Some(h)
+        fn add_blip(&mut self, _: [f32; 3]) -> Option<Blip> {
+            self.next += 1;
+            let b = self.next as Blip;
+            self.blips.insert(b);
+            Some(b)
         }
-        fn remove_blip(&mut self, b: Handle) {
+        fn entity_pos(&mut self, e: Handle) -> Option<[f32; 3]> {
+            if self.walks { self.pos.get(&e).copied() } else { None }
+        }
+        fn walk_to(&mut self, ped: Handle, pos: [f32; 3], blend: f32) -> bool {
+            self.walk = Some((ped, pos, blend));
+            self.walks
+        }
+        fn stop_walking(&mut self, _: Handle) {
+            self.stops += 1;
+        }
+        fn local_seat_in(&mut self, veh: Handle) -> Option<i8> {
+            self.local_veh.filter(|(v, _)| *v == veh).map(|(_, s)| s)
+        }
+        fn remove_blip(&mut self, b: Blip) {
             assert!(self.blips.remove(&b));
         }
         fn teleport_local(&mut self, pos: [f32; 3]) {
@@ -860,6 +1116,65 @@ mod tests {
 
         r.despawn(&mut g);
         assert!(g.alive.is_empty() && g.blips.is_empty());
+    }
+
+    fn moving(pos: [f32; 3], vel: [f32; 3]) -> State {
+        State { vel, ..st(pos, 0, None) }
+    }
+
+    #[test]
+    fn walks_with_tasks_and_corrects_drift() {
+        let mut g = Fake { walks: true, ..Default::default() };
+        let mut r = RemoteEntities::default();
+        r.update(&mut g, &moving([0.0; 3], [0.0; 3]), 0.0, 0.016);
+        let ped = r.ped.unwrap().0;
+        assert_eq!(g.blips.len(), 1);
+
+        // Running east at 4 m/s: a run task toward a point ahead, not a placement.
+        r.update(&mut g, &moving([1.0, 0.0, 0.0], [4.0, 0.0, 0.0]), 0.0, 0.016);
+        let (h, to, blend) = g.walk.take().unwrap();
+        assert_eq!((h, blend), (ped, 2.0));
+        assert!(to[0] > 1.0);
+        assert_eq!(g.pos[&ped], [0.0; 3], "the task moves it, not us");
+        // Re-issued only after the cooldown.
+        r.update(&mut g, &moving([1.1, 0.0, 0.0], [4.0, 0.0, 0.0]), 0.0, 0.016);
+        assert!(g.walk.is_none());
+        r.update(&mut g, &moving([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]), 0.0, 0.3);
+        assert!(g.walk.is_some());
+
+        // Stops: walk ended.
+        g.pos.insert(ped, [2.0, 0.0, 0.0]);
+        r.update(&mut g, &moving([2.1, 0.0, 0.0], [0.0; 3]), 0.0, 0.3);
+        assert_eq!((r.walking, g.stops), (false, 1));
+
+        // Fell far behind (blocked, ragdoll...): placed outright.
+        r.update(&mut g, &moving([20.0, 0.0, 0.0], [0.0; 3]), 0.0, 0.3);
+        assert_eq!(g.pos[&ped], [20.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn shared_car_is_driven_by_its_driver() {
+        let mut g = Fake::default();
+        let mut r = RemoteEntities::default();
+        r.update(&mut g, &st([0.0; 3], 0, None), 0.0, 0.016);
+        let ped = r.ped.unwrap().0;
+        // The friend gets in as driver; pretend that car is ours and we drive it.
+        r.update(&mut g, &st([0.0; 3], 0xCA2, Some(-1)), 0.0, 0.016);
+        let veh = r.veh.unwrap().0;
+        g.local_veh = Some((veh, -1));
+        g.pos.insert(veh, [50.0, 0.0, 0.0]);
+        r.update(&mut g, &st([0.0; 3], 0xCA2, Some(0)), 0.0, 0.016);
+        assert_eq!(g.seats[&ped], (veh, 0));
+        assert_eq!(g.pos[&veh], [50.0, 0.0, 0.0], "we drive: the friend's packets must not move our car");
+        // We move over to a passenger seat and the friend drives: their packets move it.
+        g.local_veh = Some((veh, 0));
+        r.update(&mut g, &st([60.0, 0.0, 0.0], 0xCA2, Some(-1)), 0.0, 0.016);
+        assert_eq!(g.seats[&ped], (veh, -1));
+        assert!(g.pos[&veh][0] > 50.0, "moved toward the friend at x=60");
+        // A seat clash (both claim seat 0) puts the friend one seat over.
+        g.local_veh = Some((veh, 0));
+        r.update(&mut g, &st([60.0, 0.0, 0.0], 0xCA2, Some(0)), 0.0, 0.016);
+        assert_eq!(g.seats[&ped], (veh, 1));
     }
 
     /// A one-socket fake relay: checks Join, answers JoinOk, relays a remote

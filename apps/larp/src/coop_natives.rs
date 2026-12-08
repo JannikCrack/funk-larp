@@ -67,6 +67,19 @@ natives! {
     SET_ENTITY_HEADING = "SET_ENTITY_HEADING", 0x03C1_3B80, 0xBA3B_9AE4_30D4_63F9;
     GET_ENTITY_CAN_BE_DAMAGED = "GET_ENTITY_CAN_BE_DAMAGED", 0x03C0_9B60, 0x0D0F_FA02_8A20_618C;
     SET_ENTITY_CAN_BE_DAMAGED = "SET_ENTITY_CAN_BE_DAMAGED", 0x03C1_3310, 0x46F1_79E0_F2F9_2ADD;
+    // Friend walk/run, car and blip (NativeDB "corroborated"; cells from the
+    // game's own call sites; SET_ENTITY_VELOCITY / SET_PED_INTO_VEHICLE also
+    // confirmed in game by the DB's authors).
+    TASK_GO_TO_COORD_ANY_MEANS = "TASK_GO_TO_COORD_ANY_MEANS", 0x044C_5EF0, 0x8705_C177_A43B_B734;
+    CLEAR_PED_TASKS = "CLEAR_PED_TASKS", 0x044B_D630, 0xE950_0D32_1E10_C3ED;
+    SET_ENTITY_VELOCITY = "SET_ENTITY_VELOCITY", 0x03C1_4F10, 0x9169_2E90_E366_4484;
+    SET_PED_INTO_VEHICLE = "SET_PED_INTO_VEHICLE", 0x04BF_8EA0, 0x61E3_F9C2_08A4_F29D;
+    GET_PED_IN_VEHICLE_SEAT = "GET_PED_IN_VEHICLE_SEAT", 0x04A8_5110, 0x8F49_AC99_44BF_22DD;
+    GET_CLOSEST_VEHICLE = "GET_CLOSEST_VEHICLE", 0x04A8_24C0, 0xC9BA_E7E4_AD0B_A2FC;
+    BLIP_ADD_FOR_COORDS = "BLIP_ADD_FOR_COORDS", 0x044B_BFE0, 0x0969_2FFD_AAB2_62AC;
+    SET_BLIP_COORDS = "SET_BLIP_COORDS", 0x044C_28C0, 0x1DC2_B631_B009_8B0A;
+    REMOVE_BLIP = "REMOVE_BLIP", 0x044C_2080, 0xB855_5AB5_0D3C_3625;
+    DOES_BLIP_EXIST = "DOES_BLIP_EXIST", 0x044B_DB20, 0xBF7F_4C4E_327D_05E8;
 }
 
 /// A script's reference to an entity (16 bytes; all zero is none).
@@ -274,6 +287,65 @@ pub fn can_be_damaged(e: Entity) -> bool {
 pub fn set_can_be_damaged(e: Entity, on: bool) {
     let [a, b] = entity_args(e);
     call::<0>(SET_ENTITY_CAN_BE_DAMAGED, &[a, b, u64::from(on)]);
+}
+
+/// `TASK_GO_TO_COORD_ANY_MEANS(ped, pos, move_blend, no vehicle, false, 0, -1.0)`:
+/// walk (1.0), run (2.0) or sprint (3.0) to `pos` with the ped's own animation.
+pub fn task_go_to(ped: Entity, pos: [f32; 3], move_blend: f32) {
+    let [a, b] = entity_args(ped);
+    let [x, y] = vec_cells(pos);
+    call::<0>(TASK_GO_TO_COORD_ANY_MEANS, &[a, b, x, y, u64::from(move_blend.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]);
+}
+
+/// `CLEAR_PED_TASKS(ped, false, false)`.
+pub fn clear_tasks(ped: Entity) {
+    let [a, b] = entity_args(ped);
+    call::<0>(CLEAR_PED_TASKS, &[a, b, 0, 0]);
+}
+
+pub fn set_velocity(e: Entity, vel: [f32; 3]) {
+    let [a, b] = entity_args(e);
+    let [x, y] = vec_cells(vel);
+    call::<0>(SET_ENTITY_VELOCITY, &[a, b, x, y]);
+}
+
+/// Seat -1 is the driver.
+pub fn set_ped_into_vehicle(ped: Entity, veh: Entity, seat: i32) {
+    let [a, b] = entity_args(ped);
+    let [c, d] = entity_args(veh);
+    call::<0>(SET_PED_INTO_VEHICLE, &[a, b, c, d, seat as u32 as u64]);
+}
+
+pub fn ped_in_seat(veh: Entity, seat: i32) -> Entity {
+    let [a, b] = entity_args(veh);
+    Entity(call::<2>(GET_PED_IN_VEHICLE_SEAT, &[a, b, seat as u32 as u64]))
+}
+
+/// `GET_CLOSEST_VEHICLE(pos, radius, model, flags)`; model 0 = any.
+pub fn closest_vehicle(pos: [f32; 3], radius: f32, model: u64, flags: i32) -> Entity {
+    let [x, y] = vec_cells(pos);
+    Entity(call::<2>(GET_CLOSEST_VEHICLE, &[x, y, u64::from(radius.to_bits()), model, flags as u32 as u64]))
+}
+
+/// `BLIP_ADD_FOR_COORDS(style, pos)`: the blip id (0 = none).
+pub fn blip_add_for_coords(style: u32, pos: [f32; 3]) -> i32 {
+    let [x, y] = vec_cells(pos);
+    call::<1>(BLIP_ADD_FOR_COORDS, &[u64::from(style), x, y])[0] as i32
+}
+
+pub fn set_blip_coords(blip: i32, pos: [f32; 3]) {
+    let [x, y] = vec_cells(pos);
+    call::<1>(SET_BLIP_COORDS, &[blip as u32 as u64, x, y]);
+}
+
+pub fn blip_exists(blip: i32) -> bool {
+    call::<1>(DOES_BLIP_EXIST, &[blip as u32 as u64])[0] & 0xFF != 0
+}
+
+/// `REMOVE_BLIP(&blip)` (it takes the blip by reference and clears it).
+pub fn remove_blip(blip: i32) {
+    let mut cell = blip as u32 as u64;
+    call::<0>(REMOVE_BLIP, &[&raw mut cell as u64]);
 }
 
 pub fn frame_count() -> i32 {
