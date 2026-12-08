@@ -13,6 +13,19 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
+    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
+    // `CS_ShadowRenderTiledCascadesAlpha*`, LarpCity PR #2586): two or four console waves
+    // to a group, no LDS, no `s_barrier`, and no cross-lane value moves.
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:

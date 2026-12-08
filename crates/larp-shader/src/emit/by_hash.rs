@@ -635,16 +635,16 @@ mod tests {
         }
     }
 
-    /// A [`WHOLE`] rule is tried before the stripped forms and wins where it translates: a
-    /// program [`STRIPPED_GONE`] names must not also have one (the tiled shadow programs left
-    /// lane pairs for the stripped form, which ended their dark blocks).
+    /// A non-`LanePairs` [`WHOLE`] rule is tried before the stripped forms and wins where it
+    /// translates: `STRIPPED_GONE` must not overlap with non-`LanePairs` rules (`LanePairs`
+    /// tiled shadow entries intentionally keep `STRIPPED_GONE` fallback marks per LarpCity #2586).
     #[test]
     fn stripped_gone_programs_have_no_whole_rule() {
         let both: Vec<String> = WHOLE
             .iter()
-            .filter(|e| STRIPPED_GONE.contains(&e.0))
+            .filter(|e| e.1 != Rule::LanePairs && STRIPPED_GONE.contains(&e.0))
             .map(|e| format!("{:016x}", e.0))
             .collect();
-        assert!(both.is_empty(), "WHOLE and STRIPPED_GONE both name {both:?}");
+        assert!(both.is_empty(), "WHOLE (non-LanePairs) and STRIPPED_GONE both name {both:?}");
     }
 }

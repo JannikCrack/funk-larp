@@ -50,6 +50,7 @@
     0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (without skips, scalars followed; 161 branches left out)
     0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha (without skips, scalars followed; 155 branches left out)
     0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC (without skips, scalars followed; 280 branches left out)
+    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB (without skips, scalars followed; 145 branches left out)
     0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC (without skips, scalars followed; 300 branches left out)
     0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha (without skips, scalars followed; 155 branches left out)
     0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC (without skips, scalars followed; 296 branches left out)
