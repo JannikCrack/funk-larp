@@ -57,37 +57,59 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
-/// Kick large queued buffer uploads (`heapfeed` / `owned_sends` / ready `pieces`)
-/// onto `copy_queue` + signal `copy_fence` at the very start of `Host::submit`
-/// so DMA overlaps with CPU submission preparation (`AskOnce` / `run_deferred` /
-/// `prelude` / RT builds / `texture_send`). Default ON (`0` / `off` disables).
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
+/// Opt-in boolean helper (defaults to OFF unless explicitly set to `1`/`on`/`true`).
+fn opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+}
+
+#[inline]
+fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = opt_in_flag(std::env::var_os(var).as_deref());
+        if on {
+            tracing::info!(on, "perf: {label} ({var})");
+        }
+        on
+    })
+}
+
+/// Opt-in early copy-queue kick (`LARP_EARLY_COPY_KICK=1`, default OFF).
 #[inline]
 pub(crate) fn early_copy_kick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
+    env_opt_in(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
 }
 
-/// Request `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` for `Host::copy_queue` (falling
-/// back cleanly to `NORMAL` if the driver refuses). Default ON (`0` / `off` disables).
+/// Opt-in high-priority D3D12 copy queue (`LARP_COPY_QUEUE_HIGH_PRIO=1`, default OFF).
 #[inline]
 pub(crate) fn copy_queue_high_prio() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_COPY_QUEUE_HIGH_PRIO", "high-priority D3D12 copy queue")
+    env_opt_in(&ON, "LARP_COPY_QUEUE_HIGH_PRIO", "high-priority D3D12 copy queue")
 }
 
-/// Default threshold (in bytes) below which eligible `GRAPHICS`-queue buffer
-/// uploads run inline on the `GRAPHICS` queue instead of triggering a cross-engine
-/// `copy_queue` -> `GRAPHICS` fence wait.
-const DEFAULT_DIRECT_COPY_BYTES: u64 = 512 << 10;
+/// Default direct-queue upload threshold: `0` (OFF by default; opt-in via `LARP_DIRECT_COPY_KB=<kb>|all`).
+const DEFAULT_DIRECT_COPY_BYTES: u64 = 0;
 
 fn parse_direct_copy_limit(value: Option<&std::ffi::OsStr>) -> u64 {
     let Some(raw) = value.and_then(|v| v.to_str()).map(str::trim) else {
         return DEFAULT_DIRECT_COPY_BYTES;
     };
-    if raw.is_empty() {
-        return DEFAULT_DIRECT_COPY_BYTES;
-    }
-    if raw.eq_ignore_ascii_case("off") || raw == "0" {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw == "0" {
         return 0;
     }
     if raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("max") {
@@ -99,9 +121,8 @@ fn parse_direct_copy_limit(value: Option<&std::ffi::OsStr>) -> u64 {
     }
 }
 
-/// Byte threshold for inlining eligible `GRAPHICS`-queue uploads directly on
-/// `GRAPHICS` (`LARP_DIRECT_COPY_KB`, default `512` KiB; `0`/`off` disables;
-/// `all`/`max` routes all eligible graphics-queue uploads direct).
+/// Opt-in byte threshold for inlining eligible `GRAPHICS`-queue uploads directly on
+/// `GRAPHICS` (`LARP_DIRECT_COPY_KB`, default `0` = OFF; set `<kb>` or `all` to opt in).
 #[inline]
 pub(crate) fn direct_copy_limit_bytes() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
@@ -109,7 +130,7 @@ pub(crate) fn direct_copy_limit_bytes() -> u64 {
         let bytes = parse_direct_copy_limit(std::env::var_os("LARP_DIRECT_COPY_KB").as_deref());
         if bytes == u64::MAX {
             tracing::info!("perf: direct-queue buffer upload fast path (LARP_DIRECT_COPY_KB=all)");
-        } else {
+        } else if bytes > 0 {
             tracing::info!(
                 kb = bytes / 1024,
                 "perf: direct-queue buffer upload fast path (LARP_DIRECT_COPY_KB)"
@@ -121,7 +142,7 @@ pub(crate) fn direct_copy_limit_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_DIRECT_COPY_BYTES, flag_on, parse_direct_copy_limit};
+    use super::{DEFAULT_DIRECT_COPY_BYTES, flag_on, opt_in_flag, parse_direct_copy_limit};
     use std::ffi::OsStr;
 
     #[test]
@@ -143,7 +164,19 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_flag_defaults_off_and_accepts_explicit_on_values() {
+        assert!(!opt_in_flag(None));
+        for v in ["", "0", "off", "false", "garbage"] {
+            assert!(!opt_in_flag(Some(OsStr::new(v))), "{v:?} should stay off");
+        }
+        for v in ["1", "on", "ON", "true", " TRUE ", " 1\r\n"] {
+            assert!(opt_in_flag(Some(OsStr::new(v))), "{v:?} should enable opt-in");
+        }
+    }
+
+    #[test]
     fn direct_copy_limit_parses_defaults_kb_off_and_all() {
+        assert_eq!(DEFAULT_DIRECT_COPY_BYTES, 0);
         assert_eq!(parse_direct_copy_limit(None), DEFAULT_DIRECT_COPY_BYTES);
         assert_eq!(parse_direct_copy_limit(Some(OsStr::new(""))), DEFAULT_DIRECT_COPY_BYTES);
         assert_eq!(parse_direct_copy_limit(Some(OsStr::new("0"))), 0);
