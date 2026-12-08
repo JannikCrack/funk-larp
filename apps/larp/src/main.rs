@@ -6,6 +6,15 @@
 mod advisor;
 mod agility;
 mod census;
+// Co-op client (`LARP_COOP=1`); its script-thread tick is driven from `coop_natives.rs`.
+#[allow(dead_code)]
+mod coop;
+// Script natives and the per-frame script tick (`LARP_COOP=1`, build 1.0.2.1).
+#[allow(dead_code)]
+mod coop_natives;
+// Headless coop.rs <-> real relay test (ignored unless LARP_COOP_TEST_SERVER[_EXE] is set).
+#[cfg(test)]
+mod coop_live_test;
 mod copyback;
 mod heap_events;
 mod hooks;
