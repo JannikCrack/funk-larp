@@ -81,6 +81,9 @@ pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+        if skodar_mode() {
+            tracing::info!("Skodar-compatible mode: using shared Streamline backend with title-camera constants");
+        }
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
@@ -91,9 +94,15 @@ pub fn backend_streamline() -> bool {
 /// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
 /// [`larp_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
-    let backends = ["ngx", "streamline", "sl"];
+    let backends = ["ngx", "streamline", "sl", "skodar"];
     let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
-    matches!(backend, Some("streamline" | "sl"))
+    matches!(backend, Some("streamline" | "sl" | "skodar"))
+}
+
+/// Skodar-compatible startup mode (shared Streamline transport, not a second interposer).
+pub(crate) fn skodar_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_BACKEND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("skodar")))
 }
 
 /// [`prefer`] was called.
@@ -868,6 +877,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
+        crate::dlssfg::clear_streamline_camera();
         once!(warn, frame, "Streamline: no frame token");
         switch(functions, state, false, wanted, size);
         return;
@@ -944,6 +954,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
+    } else {
+        crate::dlssfg::clear_streamline_camera();
     }
 }
 
@@ -1078,6 +1090,7 @@ pub(crate) fn after_present() {
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
+    crate::dlssfg::clear_streamline_camera();
     if !live() {
         return;
     }
@@ -1157,6 +1170,8 @@ mod tests {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
         assert!(asks("sl"));
+        assert!(asks("skodar"));
+        assert!(asks("SKODAR"));
         assert!(asks("SL"));
         assert!(asks(" Streamline\r"));
         assert!(!asks_streamline(None), "unset");
