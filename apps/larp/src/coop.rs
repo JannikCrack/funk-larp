@@ -49,6 +49,8 @@ pub struct LocalPlayer {
 /// The script-thread operations co-op needs. Every method is only ever
 /// called from [`tick`] / [`shutdown`] on the script thread.
 pub trait CoopGame {
+    /// Once per tick before anything else (the real game undoes a lend left by a crash).
+    fn housekeeping(&mut self) {}
     fn local_player(&mut self) -> Option<LocalPlayer>;
     /// Get a ped to show the friend as. VI has no synchronous CREATE_PED, so
     /// the real game lends out the other story character's ped.
@@ -288,6 +290,7 @@ impl Coop {
 
     /// One frame on the script thread.
     pub fn tick<G: CoopGame>(&mut self, game: &mut G) {
+        game.housekeeping();
         let now = Instant::now();
         let dt = self.last_tick.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.25);
         self.last_tick = Some(now);
@@ -538,22 +541,96 @@ pub fn active() -> bool {
 // ---------------------------------------------------------------- the real game
 
 /// [`CoopGame`] over `coop_natives` (build 1.0.2.1). The friend is shown as
-/// the other story character's ped, moved with SET_ENTITY_COORDS and parked
-/// back where it was on release. Not available yet (no native found): spawning
-/// vehicles, setting heading/velocity, blips.
+/// the other story character's ped, moved with SET_ENTITY_COORDS and turned
+/// with SET_ENTITY_HEADING, made undamageable while lent, and parked back
+/// where it was on release. The lend is written to `coop-lent.txt`, so a
+/// crash or a close mid-session is undone on the next co-op launch. Not
+/// available (no safe native): spawning vehicles, blips, walk animation.
 pub struct NativeGame {
     pub snap: Option<crate::coop_natives::Snapshot>,
 }
 
-/// The lent ped and where it was parked.
-static LENT: Mutex<Option<(Handle, [f32; 3])>> = Mutex::new(None);
+/// A lent second character: which, where it was parked, and its damage flag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lent {
+    model: u64,
+    parked: [f32; 3],
+    damageable: bool,
+}
+
+impl Lent {
+    fn to_line(self) -> String {
+        let [x, y, z] = self.parked;
+        format!("{:#x} {x} {y} {z} {}\n", self.model, u8::from(self.damageable))
+    }
+    fn from_line(s: &str) -> Option<Self> {
+        let mut it = s.split_whitespace();
+        let model = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        let mut f = || it.next()?.parse::<f32>().ok();
+        let parked = [f()?, f()?, f()?];
+        let damageable = it.next()? == "1";
+        parked.iter().all(|v| v.is_finite()).then_some(Self { model, parked, damageable })
+    }
+}
+
+fn lent_file() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&base).join("LarpCustom").join("coop-lent.txt"))
+}
+
+fn write_lent(l: Option<Lent>) {
+    let Some(path) = lent_file() else { return };
+    let r = match l {
+        Some(l) => std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|()| std::fs::write(&path, l.to_line())),
+        None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+    };
+    if let Err(e) = r {
+        tracing::warn!("coop: {}: {e}", path.display());
+    }
+}
+
+/// The ped lent now.
+static LENT: Mutex<Option<(Handle, Lent)>> = Mutex::new(None);
+/// A lend left over from a session that did not end cleanly (`None` = not read yet).
+static STALE: Mutex<Option<Option<Lent>>> = Mutex::new(None);
+
+fn put_back(ped: Handle, l: Lent) {
+    use crate::coop_natives as n;
+    n::set_coords_no_offset(ped, l.parked);
+    n::set_can_be_damaged(ped, l.damageable);
+}
 
 impl CoopGame for NativeGame {
+    fn housekeeping(&mut self) {
+        use crate::coop_natives as n;
+        let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = *stale.get_or_insert_with(|| {
+            let l = lent_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| Lent::from_line(&s));
+            if let Some(l) = l {
+                tracing::info!("coop: last session left the second character out ({l:?}); putting it back");
+            }
+            l
+        });
+        let Some(l) = rec else { return };
+        if LENT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return; // `acquire_ped` took it over
+        }
+        let ped = n::secondary_player_ped();
+        if !ped.is_none() && n::exists(ped) && n::model(ped) == l.model {
+            put_back(ped, l);
+            *stale = Some(None);
+            write_lent(None);
+            tracing::info!("coop: second character put back at {:?}", l.parked);
+        }
+    }
+
     fn local_player(&mut self) -> Option<LocalPlayer> {
         let s = self.snap?;
         let in_veh = !s.vehicle.is_none() && s.vehicle_model != 0;
         Some(LocalPlayer {
             pos: s.pos,
+            // Sent as degrees of whatever unit the title uses; turned back on the
+            // other side by `set_entity_transform`, so the value round-trips.
             heading: s.heading.to_degrees(),
             vel: s.vel,
             model_hash: s.model,
@@ -565,7 +642,7 @@ impl CoopGame for NativeGame {
         })
     }
 
-    fn acquire_ped(&mut self, _model: u64, pos: [f32; 3], _heading: f32) -> Option<Handle> {
+    fn acquire_ped(&mut self, _model: u64, pos: [f32; 3], heading: f32) -> Option<Handle> {
         use crate::coop_natives as n;
         let ped = n::secondary_player_ped();
         if ped.is_none() || !n::exists(ped) {
@@ -573,27 +650,42 @@ impl CoopGame for NativeGame {
         }
         let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
         if lent.is_none_or(|(h, _)| h != ped) {
-            let parked = n::coords(ped);
-            *lent = Some((ped, parked));
-            tracing::info!("coop: showing friend as second character {ped} (parked at {parked:?})");
+            let model = n::model(ped);
+            // A lend left from a crash: its parked spot is the real one.
+            let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+            let l = match stale.and_then(|s| s).filter(|s| s.model == model) {
+                Some(s) => {
+                    *stale = Some(None);
+                    s
+                }
+                None => Lent { model, parked: n::coords(ped), damageable: n::can_be_damaged(ped) },
+            };
+            write_lent(Some(l));
+            n::set_can_be_damaged(ped, false);
+            *lent = Some((ped, l));
+            tracing::info!("coop: showing friend as second character {ped} ({l:?})");
         }
         n::set_coords(ped, pos);
+        n::set_heading(ped, heading.to_radians());
         Some(ped)
     }
 
     fn release_ped(&mut self, ped: Handle) {
         use crate::coop_natives as n;
-        if let Some((h, parked)) = LENT.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let taken = LENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((h, l)) = taken
             && h == ped
             && n::exists(ped)
         {
-            n::set_coords_no_offset(ped, parked);
-            tracing::info!("coop: second character parked back at {parked:?}");
+            put_back(ped, l);
+            write_lent(None);
+            tracing::info!("coop: second character parked back at {:?}", l.parked);
         }
     }
 
-    fn set_entity_transform(&mut self, entity: Handle, pos: [f32; 3], _heading: f32) {
+    fn set_entity_transform(&mut self, entity: Handle, pos: [f32; 3], heading: f32) {
         crate::coop_natives::set_coords_no_offset(entity, pos);
+        crate::coop_natives::set_heading(entity, heading.to_radians());
     }
 
     fn entity_exists(&mut self, entity: Handle) -> bool {
@@ -716,6 +808,14 @@ mod tests {
         assert_eq!(smooth_pos([0.0; 3], [100.0, 0.0, 0.0], 0.016), [100.0, 0.0, 0.0]);
         let p = smooth_pos([0.0; 3], [1.0, 0.0, 0.0], 0.016);
         assert!(p[0] > 0.0 && p[0] < 1.0);
+    }
+
+    #[test]
+    fn lent_record_round_trips() {
+        let l = Lent { model: 0xDEAD_BEEF_0123, parked: [-1234.5, 88.25, -3.0], damageable: true };
+        assert_eq!(Lent::from_line(&l.to_line()), Some(l));
+        assert_eq!(Lent::from_line("garbage"), None);
+        assert_eq!(Lent::from_line("0x1 NaN 0 0 1"), None);
     }
 
     #[test]

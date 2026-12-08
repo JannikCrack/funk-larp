@@ -63,6 +63,10 @@ natives! {
     SET_ENTITY_COORDS = "SET_ENTITY_COORDS", 0x03C1_3760, 0xF9F5_FD94_F97B_C258;
     SET_ENTITY_COORDS_NO_OFFSET = "SET_ENTITY_COORDS_NO_OFFSET", 0x03C1_36D0, 0x53E2_5C7A_DC65_CCAE;
     GET_FRAME_COUNT = "GET_FRAME_COUNT", 0x03E8_5700, 0x030E_FF3E_8820_56A7;
+    // Co-op friend ped (NativeDB "corroborated", signature fit cost 0).
+    SET_ENTITY_HEADING = "SET_ENTITY_HEADING", 0x03C1_3B80, 0xBA3B_9AE4_30D4_63F9;
+    GET_ENTITY_CAN_BE_DAMAGED = "GET_ENTITY_CAN_BE_DAMAGED", 0x03C0_9B60, 0x0D0F_FA02_8A20_618C;
+    SET_ENTITY_CAN_BE_DAMAGED = "SET_ENTITY_CAN_BE_DAMAGED", 0x03C1_3310, 0x46F1_79E0_F2F9_2ADD;
 }
 
 /// A script's reference to an entity (16 bytes; all zero is none).
@@ -257,6 +261,21 @@ pub fn set_coords_no_offset(e: Entity, pos: [f32; 3]) {
     call::<0>(SET_ENTITY_COORDS_NO_OFFSET, &[a, b, x, y, 0, 0, 0, u64::from((-1.0f32).to_bits())]);
 }
 
+/// `SET_ENTITY_HEADING(entity, heading)`, in the unit [`heading`] returns.
+pub fn set_heading(e: Entity, heading: f32) {
+    let [a, b] = entity_args(e);
+    call::<0>(SET_ENTITY_HEADING, &[a, b, u64::from(heading.to_bits())]);
+}
+
+pub fn can_be_damaged(e: Entity) -> bool {
+    call::<1>(GET_ENTITY_CAN_BE_DAMAGED, &entity_args(e))[0] & 0xFF != 0
+}
+
+pub fn set_can_be_damaged(e: Entity, on: bool) {
+    let [a, b] = entity_args(e);
+    call::<0>(SET_ENTITY_CAN_BE_DAMAGED, &[a, b, u64::from(on)]);
+}
+
 pub fn frame_count() -> i32 {
     call::<1>(GET_FRAME_COUNT, &[])[0] as i32
 }
@@ -415,6 +434,33 @@ mod tests {
         let mut no_test = code;
         no_test[5] = 0x90;
         assert!(!handler_matches(&no_test, GET_FRAME_COUNT.id));
+    }
+
+    /// Every handler in `ALL` checked against the retail exe on disk, the same
+    /// check `install` makes. `LARP_COOP_EXE` overrides the path.
+    #[test]
+    #[ignore = "needs the retail exe"]
+    fn natives_match_retail_exe() {
+        let path = std::env::var("LARP_COOP_EXE").unwrap_or_else(|_| r"D:\gta\GAMEFIX\game_scarlett_master.exe".into());
+        let exe = std::fs::read(&path).expect("retail exe");
+        assert_eq!(blake3::hash(&exe).to_hex().as_str(), RETAIL_BUILD, "not build 1.0.2.1");
+        let u16_at = |o: usize| u16::from_le_bytes([exe[o], exe[o + 1]]) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3C);
+        let (count, opt) = (u16_at(pe + 6), u16_at(pe + 20));
+        let file_off = |rva: usize| {
+            (0..count).find_map(|i| {
+                let s = pe + 24 + opt + i * 40;
+                let (va, raw_size, raw) = (u32_at(s + 12), u32_at(s + 16), u32_at(s + 20));
+                (rva >= va && rva < va + raw_size).then(|| raw + rva - va)
+            })
+        };
+        for n in ALL {
+            let o = file_off(n.rva).unwrap_or_else(|| panic!("{} not in a section", n.name));
+            assert!(handler_matches(&exe[o..o + 0x100], n.id), "{} at {:#x} is not id {:#018x}", n.name, n.rva, n.id);
+        }
+        let o = file_off(TICK_RVA).unwrap();
+        assert_eq!(exe[o..o + TICK_ENTRY.len()], TICK_ENTRY);
     }
 
     #[test]
