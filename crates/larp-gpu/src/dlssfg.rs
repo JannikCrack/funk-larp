@@ -810,7 +810,7 @@ pub(crate) fn clear_streamline_camera() {
 fn skodar_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SKODAR_CAMERA").map_or_else(crate::slfg::skodar_mode, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
+        let on = std::env::var("LARP_SKODAR_CAMERA").map_or_else(|_| crate::slfg::skodar_mode(), |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
         tracing::info!(on, "Streamline: title camera reprojection (experimental)");
         on
     })
@@ -1132,6 +1132,26 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+}
+
+#[cfg(test)]
+mod streamline_camera_tests {
+    use super::{M4, View, mul};
+
+    #[test]
+    fn current_to_previous_reprojection_tracks_translation_and_inverse() {
+        let identity: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let previous = View { to_world: identity, from_world: identity, to_clip: identity, from_clip: identity, near: 0.1, far: 100.0, fov: 1.0, aspect: 1.0 };
+        let mut current = previous;
+        current.to_world[3][0] = 2.0;
+        current.from_world[3][0] = -2.0;
+        let to_previous = current.clip_to_clip_of(&previous);
+        let to_current = previous.clip_to_clip_of(&current);
+        assert_eq!(to_previous[3][0], 2.0);
+        assert_eq!(to_current[3][0], -2.0);
+        assert_eq!(mul(&to_previous, &to_current), identity);
+        assert_eq!(current.clip_to_clip_of(&current), identity);
     }
 }
 
