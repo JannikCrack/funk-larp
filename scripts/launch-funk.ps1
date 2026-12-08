@@ -86,6 +86,8 @@ $opt = @{
     f16_native          = 'off'
     interp_high_half    = 'off'
     trainer             = 'off'
+    data_dir            = 'default'
+    cache_dir           = 'default'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
@@ -107,8 +109,26 @@ if ($Profile -and -not $FrameRate) { $opt['frame_rate'] = '60' }
 Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
 
 $funkRoot = Join-Path $env:LOCALAPPDATA 'funk-larp'
-$env:LARP_CACHE_DIR = Join-Path $funkRoot 'cache'
-$env:LARP_DATA_DIR  = Join-Path $env:APPDATA 'funk-larp\data'
+$localCache = Join-Path $here 'cache'
+$localData  = Join-Path $here 'data'
+if ($opt['cache_dir'] -in @('portable', 'local')) {
+    $env:LARP_CACHE_DIR = $localCache
+} elseif ($opt['cache_dir'] -and $opt['cache_dir'] -ne 'default') {
+    $env:LARP_CACHE_DIR = $opt['cache_dir']
+} elseif (Test-Path -LiteralPath $localCache -PathType Container) {
+    $env:LARP_CACHE_DIR = $localCache
+} else {
+    $env:LARP_CACHE_DIR = Join-Path $funkRoot 'cache'
+}
+if ($opt['data_dir'] -in @('portable', 'local')) {
+    $env:LARP_DATA_DIR = $localData
+} elseif ($opt['data_dir'] -and $opt['data_dir'] -ne 'default') {
+    $env:LARP_DATA_DIR = $opt['data_dir']
+} elseif (Test-Path -LiteralPath $localData -PathType Container) {
+    $env:LARP_DATA_DIR = $localData
+} else {
+    $env:LARP_DATA_DIR = Join-Path $env:APPDATA 'funk-larp\data'
+}
 
 # Core & runtime setup.
 $env:LARP_CORES = $opt['cores']
