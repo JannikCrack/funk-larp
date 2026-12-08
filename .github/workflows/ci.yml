@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, feature/skodar-camera-fix]
   pull_request:
     branches: [main, amd-test, linux-test]
+  workflow_dispatch:
   merge_group:
     branches: [main]
 
@@ -171,10 +172,10 @@ jobs:
         run: cargo build --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        if: steps.filter.outputs.code_changed == 'true' && (github.ref == 'refs/heads/feature/skodar-camera-fix' || (github.event_name == 'pull_request' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: larp-camera-test-${{ github.sha }}
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
