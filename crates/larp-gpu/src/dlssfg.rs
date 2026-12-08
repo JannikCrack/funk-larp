@@ -792,6 +792,12 @@ struct Inputs {
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
+// Gimzzy-inspired bounded pool. Only reuse slots not held by a pending
+// command list, submitted frame or Streamline's retained input history.
+// This is an ownership guard, not a substitute for Streamline GPU fences.
+const FG_POOL_MAX: usize = 12;
+static FG_POOL: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
 static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
@@ -810,7 +816,7 @@ pub(crate) fn clear_streamline_camera() {
 fn skodar_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SKODAR_CAMERA").map_or_else(|_| crate::slfg::skodar_mode(), |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
+        let on = std::env::var("LARP_SKODAR_CAMERA").or_else(|_| std::env::var("LARP_SLFG_MATRICES")).map_or_else(|_| crate::slfg::skodar_mode(), |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
         tracing::info!(on, "Streamline: title camera reprojection (experimental)");
         on
     })
@@ -873,8 +879,21 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    let pooled = crate::slfg::gimzzy_mode();
+    let mut pool = held(&FG_POOL);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    if pooled {
+        if let Some(copies) = pool.iter().find(|c| Arc::strong_count(c) == 1 && c.made_for == [depth_key, vectors_key]) {
+            return Some(copies.clone());
+        }
+        // Drop unused incompatible allocations before making a new pair.
+        pool.retain(|c| Arc::strong_count(c) != 1);
+        if pool.len() >= FG_POOL_MAX {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| tracing::warn!("Gimzzy-compatible FG: input pool full; skipping dispatch instead of overwriting retained input"));
+            return None;
+        }
+    } else if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -895,7 +914,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if pooled {
+        pool.push(made.clone());
+    } else {
+        *slot = Some(made.clone());
+    }
     Some(made)
 }
 
@@ -2006,6 +2029,8 @@ fn forget_inputs() {
     }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
+    // In-flight command lists and Streamline retain their own Arc references.
+    held(&FG_POOL).retain(|c| Arc::strong_count(c) != 1);
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2714,6 +2739,11 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let gimzzy = crate::slfg::gimzzy_mode();
+        let normalized_scale = |i: usize| {
+            // Gimzzy Skodar interprets zero as a normalized scale of one.
+            if gimzzy && self.vectors_scale[i] == 0.0 { 1.0 } else { scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32 }
+        };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         if let Some((view, before)) = self.camera {
             let before = if self.reset || reset_history { view } else { before };
@@ -2722,7 +2752,7 @@ impl ForStreamline {
             // Dilih 1.2.4.2 uses a normalized scale of 1 for a zero scale input.
             let scale_camera = |i: usize| {
                 let size = self.vectors_size[i].max(1) as f32;
-                if skodar && self.vectors_scale[i] == 0.0 { 1.0 } else { scale(self.vectors_scale[i]) / size }
+                if skodar && self.vectors_scale[i] == 0.0 { 1.0 } else { normalized_scale(i) }
             };
             return abi::Constants {
                 base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -2761,7 +2791,7 @@ impl ForStreamline {
             clip_to_prev_clip: identity,
             prev_clip_to_clip: identity,
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+            mvec_scale: [0, 1].map(normalized_scale),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: [0.0, 0.0, 0.0],
             camera_up: [0.0, 1.0, 0.0],
