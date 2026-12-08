@@ -49,7 +49,7 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
   - Full stock global `uav_barrier()` before and after `BuildRaytracingAccelerationStructure`, with `rt_fast_build = off` and experimental copy-queue flags opt-in only.
   - Upstream **LarpCity `v1.2.6-rc.1`** stability fixes: sparse tile unmaps ordered after copy-queue writes (`#2378`), enhanced barrier sync/access validation (`#2389`), Streamline FG reprojection/history resets (`#590`), lock-free readbacks seqlock fix (`#1774`), full block scan when sizing packed RT index buffers (`#2282`), held fence ref safety (`#3033`), and spatial audio COM fallback (`#3179`).
   - Complete `bin\shader-replace\` bundle (86 `.dxil` + 64 `.views` + 5 `.interface`) fixing reflective indoor floors and enabling full host DXR.
-- **Opt-in Native Ultrawide Support**: native `2560x1080` (21:9), `3440x1440` (21:9), `3840x1600` (21:9), and `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
+- **Opt-in Native Ultrawide & 16:10 Support**: native `2560x1600` / `2880x1800` / `3840x2400` (16:10) and `2560x1080` / `3440x1440` / `3840x1600` (21:9) / `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
 - **Opt-in experiments** in `options.ini` / env: `rt_fast_build` (`off`/`tlas`/`dynamic`/`all`), `f16_native`, `interp_high_half`, `LARP_DIRECT_COPY_KB`, `LARP_EARLY_COPY_KICK`.
 
 ---

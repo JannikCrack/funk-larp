@@ -6,14 +6,17 @@
 #   SDL3.dll                                       — SDL 3 win32-x64 (SHA-256 pinned)
 #   fsr\amd_fidelityfx_*_dx12.dll                  — AMD FidelityFX SDK 2.4.0 (signed + SHA-256 pinned)
 #   dlss\nvngx_dlss{,d,g}.dll                      — NVIDIA DLSS SDK 310.9.16 (signed + SHA-256 pinned)
+#   streamline\sl.*.dll + nvngx_dlss{,g}.dll       — NVIDIA Streamline SDK 2.14.16 (signed by NVIDIA)
 param(
     [string]$Target = '',
     [string]$AgilityVersion = '1.620.2',
     [string]$SdlVersion = '3.4.22',
+    [string]$StreamlineVersion = '2.14.16',
     [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'funk-larp\cache' }) 'downloads'),
     [switch]$Force,
     [switch]$NoFsr,
-    [switch]$Dlss
+    [switch]$Dlss,
+    [switch]$NoStreamline
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -147,6 +150,53 @@ if ($Dlss) {
         'nvngx_dlssd.dll' = 'B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE'
         'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
     } $dlssDir 'NVIDIA Corporation'
+}
+
+# --- NVIDIA Streamline SDK (for Streamline DLSS-G / Reflex / PCL) -----------
+if ($Dlss -and -not $NoStreamline) {
+    $slDir = Join-Path $Target 'streamline'
+    New-Item -ItemType Directory -Force $slDir | Out-Null
+    $slDlls = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
+    $slNeed = $Force
+    if (-not $slNeed) {
+        foreach ($f in $slDlls) {
+            if (-not (Test-Path (Join-Path $slDir $f))) { $slNeed = $true; break }
+        }
+    }
+    if ($slNeed) {
+        $slZip = Get-Download "https://github.com/NVIDIA-RTX/Streamline/releases/download/v$StreamlineVersion/streamline-sdk-v$StreamlineVersion.zip" "streamline-sdk-v$StreamlineVersion.zip"
+        $archive = [IO.Compression.ZipFile]::OpenRead($slZip)
+        try {
+            foreach ($f in $slDlls) {
+                $e = $archive.Entries | Where-Object {
+                    ($_.FullName -eq "bin/x64/$f" -or $_.FullName -like "*/bin/x64/$f") -and $_.FullName -notlike '*development*'
+                } | Select-Object -First 1
+                if (-not $e) { throw "$slZip has no bin/x64/$f" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $slDir $f), $true)
+            }
+            $lic = $archive.Entries | Where-Object { $_.FullName -eq 'license.txt' -or $_.FullName -like '*/license.txt' } | Select-Object -First 1
+            if ($lic) { [IO.Compression.ZipFileExtensions]::ExtractToFile($lic, (Join-Path $slDir 'license.txt'), $true) }
+        } finally { $archive.Dispose() }
+    } else {
+        Write-Host "present   $slDir (Streamline $StreamlineVersion)"
+    }
+    # Copy verified NGX DLSS / DLSS-G DLLs beside Streamline plugins so sl.dlss_g finds them immediately.
+    foreach ($f in 'nvngx_dlss.dll', 'nvngx_dlssg.dll') {
+        $src = Join-Path $dlssDir $f
+        $dst = Join-Path $slDir $f
+        if ((Test-Path $src) -and ($Force -or -not (Test-Path $dst))) {
+            Copy-Item -Force $src $dst
+        }
+    }
+    foreach ($f in ($slDlls + @('nvngx_dlss.dll', 'nvngx_dlssg.dll'))) {
+        $p = Join-Path $slDir $f
+        if (-not (Test-Path $p)) { throw "Missing $p after Streamline setup" }
+        $sig = Get-AuthenticodeSignature $p
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA Corporation') {
+            throw "$p is not signed by NVIDIA Corporation ($($sig.Status))"
+        }
+    }
+    Write-Host "Streamline $slDir (SDK $StreamlineVersion, signed by NVIDIA Corporation)"
 }
 
 Write-Host ''
