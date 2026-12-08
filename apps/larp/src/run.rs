@@ -934,6 +934,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("fg_backend", "LARP_FG_BACKEND", |v| match v {
             "streamline" => Some("streamline"),
             "skodar" => Some("skodar"),
+            "gimzzy" => Some("gimzzy"),
             _ => None,
         }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
