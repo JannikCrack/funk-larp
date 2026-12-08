@@ -803,10 +803,14 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 // Previous valid title camera for the Streamline path only.
 static STREAMLINE_VIEW: Mutex<Option<View>> = Mutex::new(None);
 
+pub(crate) fn clear_streamline_camera() {
+    *held(&STREAMLINE_VIEW) = None;
+}
+
 fn skodar_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SKODAR_CAMERA").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
+        let on = std::env::var("LARP_SKODAR_CAMERA").map_or_else(crate::slfg::skodar_mode, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
         tracing::info!(on, "Streamline: title camera reprojection (experimental)");
         on
     })
@@ -2694,6 +2698,12 @@ impl ForStreamline {
         if let Some((view, before)) = self.camera {
             let before = if self.reset || reset_history { view } else { before };
             let [right, up, forward, position] = view.axes();
+            let skodar = crate::slfg::skodar_mode();
+            // Dilih 1.2.4.2 uses a normalized scale of 1 for a zero scale input.
+            let scale_camera = |i: usize| {
+                let size = self.vectors_size[i].max(1) as f32;
+                if skodar && self.vectors_scale[i] == 0.0 { 1.0 } else { scale(self.vectors_scale[i]) / size }
+            };
             return abi::Constants {
                 base: abi::BaseStructure::new(abi::CONSTANTS, 2),
                 camera_view_to_clip: single(&view.to_clip),
@@ -2702,7 +2712,7 @@ impl ForStreamline {
                 clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),
                 prev_clip_to_clip: single(&before.clip_to_clip_of(&view)),
                 jitter_offset: self.jitter,
-                mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+                mvec_scale: [0, 1].map(scale_camera),
                 camera_pinhole_offset: [0.0, 0.0],
                 camera_pos: position,
                 camera_up: up,
@@ -2714,12 +2724,12 @@ impl ForStreamline {
                 camera_aspect_ratio: view.aspect,
                 motion_vectors_invalid_value: 0.0,
                 depth_inverted: abi::boolean(self.depth_inverted),
-                camera_motion_included: abi::boolean(slfg_flag(SLFG_CAMERA, 1) != 0),
+                camera_motion_included: abi::boolean(skodar || slfg_flag(SLFG_CAMERA, 1) != 0),
                 motion_vectors_3d: abi::FALSE,
                 reset: abi::boolean(self.reset || reset_history),
                 orthographic_projection: abi::FALSE,
-                motion_vectors_dilated: abi::boolean(slfg_flag(SLFG_DILATED, 0) != 0),
-                motion_vectors_jittered: abi::boolean(slfg_flag(SLFG_JITTERED, u8::from(self.vectors_jittered)) != 0),
+                motion_vectors_dilated: abi::boolean(!skodar && slfg_flag(SLFG_DILATED, 0) != 0),
+                motion_vectors_jittered: abi::boolean(if skodar { self.vectors_jittered } else { slfg_flag(SLFG_JITTERED, u8::from(self.vectors_jittered)) != 0 }),
                 min_relative_linear_depth_object_separation: 40.0,
             };
         }
