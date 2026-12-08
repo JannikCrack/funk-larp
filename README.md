@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.5`** + **`v1.2.6`** RT/descriptor/queue stability fixes) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
+**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.6-rc.1`**) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
 
 > **Hardware note:** FUNK was built, tuned, and stress-tested on an **Intel Core Ultra 7 265KF (8 P-cores + 12 E-cores, no HT) + NVIDIA RTX 5070 Ti 16 GB + 32 GB DDR5**.
 > Public releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below!
@@ -13,7 +13,7 @@
 
 ## What's Inside FUNK
 
-FUNK combines **LarpCity `v1.2.5`** (+ **`v1.2.6`** RT/descriptor/queue/audio fixes) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
+FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1.2.6-rc.1` Cache: NONE fixes) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
 
 ### Frame Pacing & Stutter Elimination
 - **Sub-ms hybrid frame pacer (`sleep_precise`) + 40 FPS indoor speed fix**: eliminates Windows timer-overshoot sawtooth (`28 ↔ 56 ms` swings) and clamps the frame pacer floor to the title's `frame_rate` setting (`30` / `40` / `60`) so 40 FPS mode never fast-forwards 1.5× in light indoor scenes (while preserving 30 FPS cutscenes).

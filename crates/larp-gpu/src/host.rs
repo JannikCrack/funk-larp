@@ -3264,7 +3264,7 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!(
             build = build_name(),
-            "funk-larp (github.com/funkyraptorzz/funk-larp; based on LarpCity v1.2.5 + v1.2.6 fixes): larp build {}",
+            "funk-larp (github.com/funkyraptorzz/funk-larp; based on LarpCity v1.2.6-rc.1): larp build {}",
             build_name()
         );
         let native = !on_wine();
