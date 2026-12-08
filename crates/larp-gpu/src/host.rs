@@ -15481,6 +15481,7 @@ impl Meter {
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();
+            crate::drivercache::start(); // `LARP_DRIVER_CACHE_TRIM` (off unset); once
             if let Some([avail, _, commit, limit, _]) = pc_memory()
                 && (avail < (4u64 << 30) || limit.saturating_sub(commit) < (6u64 << 30))
             {
@@ -18884,6 +18885,15 @@ fn switch_borderless(hwnd: HWND) {
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
+        }
+        // A maximized or minimized window is put to its normal place first, or the
+        // monitor-sized window it becomes is the wrong size and the frame comes back
+        // wrong (from gimzzylarpv4).
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, SW_RESTORE, ShowWindow};
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };

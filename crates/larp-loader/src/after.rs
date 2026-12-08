@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -23,15 +24,40 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use crate::detour::{DetourError, call_site};
 
 /// A site: the function its call named, and what runs after it (with the
-/// call's rcx and the site's cookie).
-#[derive(Clone, Copy)]
+/// call's rcx and the site's cookie). Written once, before its call is
+/// changed (no title code runs then), and only read after: three words
+/// read without a lock, so nothing on the call's path can be poisoned or
+/// waited on.
 struct Site {
-    callee: usize,
-    after: fn(usize, usize),
-    cookie: usize,
+    callee: AtomicUsize,
+    after: AtomicUsize,
+    cookie: AtomicUsize,
 }
 
-static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
+/// Sites at most.
+const MOST: usize = 256;
+static SITES: [Site; MOST] =
+    [const { Site { callee: AtomicUsize::new(0), after: AtomicUsize::new(0), cookie: AtomicUsize::new(0) } }; MOST];
+/// Sites taken; only `call_after` (under [`TAKING`]) adds one.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+static TAKING: Mutex<()> = Mutex::new(());
+
+/// Panics of a routine run after a call, caught (`LARP_HOOK_CATCH`: must be 0).
+static ROUTINE_PANICS: AtomicU64 = AtomicU64::new(0);
+/// Returns with no call entered on the thread (must be 0; the process ends).
+static UNPAIRED: AtomicU64 = AtomicU64::new(0);
+
+/// Panics caught in routines run after a call (must be 0).
+#[allow(dead_code)]
+pub fn after_routine_panics() -> u64 {
+    ROUTINE_PANICS.load(Ordering::Relaxed)
+}
+
+/// Returns met with no call entered on their thread (must be 0).
+#[allow(dead_code)]
+pub fn after_unpaired() -> u64 {
+    UNPAIRED.load(Ordering::Relaxed)
+}
 
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
@@ -40,14 +66,49 @@ thread_local! {
 
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+    SITES[site].callee.load(Ordering::Acquire)
 }
 
 extern "C" fn leave() -> usize {
-    let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
-    (site.after)(first, site.cookie);
+    let Some((site, back, first)) = UNDER_WAY.try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.pop())).ok().flatten()
+    else {
+        // No return address to go back to: nothing can go on. Said, then
+        // ended (a panic here ended the process too, unnamed).
+        UNPAIRED.fetch_add(1, Ordering::Relaxed);
+        let text = "larp: after-call stub reached with no call entered on this thread (larp-loader after.rs); ending the process";
+        eprintln!("{text}");
+        tracing::error!("{text}");
+        std::process::abort();
+    };
+    let s = &SITES[site];
+    // SAFETY: stored by `call_after` from a `fn(usize, usize)` before the
+    // call was changed.
+    let after = unsafe { std::mem::transmute::<usize, fn(usize, usize)>(s.after.load(Ordering::Acquire)) };
+    let cookie = s.cookie.load(Ordering::Relaxed);
+    // Our routine only: the title's function has returned already. A panic
+    // in it is caught and named; the title goes on as if no routine ran.
+    if let Err(p) = std::panic::catch_unwind(move || after(first, cookie)) {
+        routine_panicked(site, p);
+    }
     back
+}
+
+#[cold]
+#[inline(never)]
+fn routine_panicked(site: usize, p: Box<dyn std::any::Any + Send>) {
+    let n = ROUTINE_PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+    let what = p
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(not a text)".into());
+    if n <= 16 {
+        let text = format!(
+            "hook guard: after-call routine of site {site} panicked ({what}); skipped, the title goes on (after-call routines' panics {n}, must be 0)"
+        );
+        eprintln!("{text}");
+        tracing::error!("{text}");
+    }
 }
 
 unsafe extern "C" {
@@ -113,9 +174,18 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
     let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
+        let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let site = TAKEN.load(Ordering::Relaxed);
+        if site >= MOST {
+            return Err(DetourError::NoRoom(target));
+        }
+        let s = &SITES[site];
+        s.callee.store(callee, Ordering::Release);
+        s.after.store(after as usize, Ordering::Release);
+        s.cookie.store(cookie, Ordering::Release);
+        // Published before the call is changed (below), with release order.
+        TAKEN.store(site + 1, Ordering::Release);
+        site
     };
     // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];

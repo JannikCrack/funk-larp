@@ -119,6 +119,15 @@
     // (8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low). Same
     // source.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (2620618869072a85, 15 x 9
+    // groups over the 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of
+    // tiles). It decides per tile whether the local shadow is traced or taken flat, builds the
+    // trace passes' tile lists and writes the per-light grid (11520 x 136, R32) they and the
+    // light passes read. Without a rule it was taken as two host waves each with its own
+    // results, so each 8 x 4 half of the block decided for itself (flat 16 px blocks in local
+    // shadows). With this rule it is the program as the console runs it, the host waves
+    // exchanging. From gimzzylarpv4 (Gimzzy).
+    (0x2620618869072a85, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask

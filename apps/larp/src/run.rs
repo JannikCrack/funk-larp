@@ -278,6 +278,10 @@ pub fn run(
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     // Screen-effect binary patches (opt-in, byte-verified against 1.0.2.1).
     apply_screen_effect_patches(&image);
+    // The stuck weather and seasons (`LARP_WEATHER_FIX=1`; unset: nothing
+    // placed). Known build only, eleven sites compared first, all or
+    // nothing (sov87/larp-weather-fix via gimzzylarpv4).
+    crate::weather::install(&hash, image.base());
     // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).
     apply_zen2_patches(&image);
     // Last of the hooks in the title's code, so that its byte checks see

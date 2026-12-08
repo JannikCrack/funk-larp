@@ -133,28 +133,46 @@ impl Ring {
         }
     }
 
+    /// Pushes a mixer frame's samples in contiguous runs (from gimzzylarpv4):
+    /// the per-sample `%` ran two integer divides per sample on the title's
+    /// mixer thread (a hard audio deadline); a run copy needs a few per call.
     fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
+        let total = left.len().min(right.len());
+        let mut done = 0;
+        while done < total {
+            // Drop the oldest frames the new ones will not fit beside (when
+            // the ring is full each new frame evicts the oldest one, as it
+            // did per sample before).
+            let overflow = (total - done).saturating_sub(cap - self.len);
+            if overflow > 0 {
+                let drop = overflow.min(self.len);
+                self.start = (self.start + drop) % cap;
+                self.len -= drop;
+                self.dropped += drop as u64;
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
+            // Copy as far as the samples, the room and the wrap allow.
+            let head = (self.start + self.len) % cap;
+            let take = (total - done).min(cap - self.len).min(cap - head);
+            let (chunk_l, chunk_r) = (&left[done..done + take], &right[done..done + take]);
+            for (i, (&l, &r)) in chunk_l.iter().zip(chunk_r).enumerate() {
+                self.data[head + i] = [l, r];
+                self.peak = self.peak.max(l.abs()).max(r.abs());
+            }
+            done += take;
+            self.len += take;
         }
         self.frames += 1;
     }
 
-    /// Takes up to `out.len()` frames; returns how many.
+    /// Takes up to `out.len()` frames; returns how many. At most two
+    /// contiguous copies: to the end of the ring, then its wrapped start.
     fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
-        }
+        let first = n.min(cap - self.start);
+        out[..first].copy_from_slice(&self.data[self.start..self.start + first]);
+        out[first..n].copy_from_slice(&self.data[..n - first]);
         self.start = (self.start + n) % cap;
         self.len -= n;
         n

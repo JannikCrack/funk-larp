@@ -1325,6 +1325,23 @@ fn wake_decoder() {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
+                // The console's float mode (FTZ/DAZ) for the decoder's math, as the
+                // title's own threads have it (from gimzzylarpv4).
+                super::placement::console_float_mode();
+                // The "Pro Audio" multimedia class (MMCSS): the scheduler service
+                // lifts the decoder above the GPU's helper and submission threads
+                // while it has work, and still keeps a share of each period for the
+                // rest (`LARP_XMA_MMCSS=0`: off). From gimzzylarpv4.
+                #[cfg(windows)]
+                if std::env::var("LARP_XMA_MMCSS").map_or(true, |v| v.trim() != "0") {
+                    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+                    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+                    let mut index = 0u32;
+                    // SAFETY: the calling thread; `name` is NUL-terminated and outlives
+                    // the call. The class handle lives as long as the thread.
+                    let joined = unsafe { !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null() };
+                    tracing::info!(joined, "XMA decoder: Pro Audio multimedia class (LARP_XMA_MMCSS)");
+                }
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);

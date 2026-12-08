@@ -14,6 +14,11 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
   - Whole-wave shader rules for deferred lighting (`f0c91b4d2578f5bf`) and 64-lane RT local shadows trace (`eb9a057a81d18c42`), `OPT_PASSES`, and `LARP_SHADER_SAVE_ONLY` (community shadow patch via `nullpaste.org/rAgI_uV_eEkj`).
   - Verified runtime downloader `scripts/get-runtime.ps1` (PR #198 by `c0ldpiston`).
   - Curated & benchmarked ports of `GIMZZY v3`, `cnf-extras`, and `ZerefDragnee1l` DLSS NaN/Inf guard.
+- **gimzzylarpv4** by **Gimzzy** (GPL-3.0-or-later), ported selectively:
+  - NaN/Inf guards in the projected decal replacement shaders (`1f1fbd86759b3da2`, `b96880482a17f632`, `e4a9f58e3acfcf7b`, `c4183d3cbee28e8e`) and the final composite (`7c649c422f6208e4`), rebased onto `view_heap_layout.hlsli`.
+  - The `WaveWide` rule for `CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620618869072a85`, flat 16 px blocks in local shadows).
+  - Lock-free after-call hook sites with a panic guard (`larp-loader` `after.rs`), Alt+Enter from a maximized window, premultiplied SDR UI over HDR10, run-copy DualSense haptics ring, XMA decoder FTZ/DAZ and "Pro Audio" MMCSS, `LARP_DRIVER_CACHE_TRIM` (opt-in).
+  - The stuck weather and season fix (`LARP_WEATHER_FIX=1`, opt-in), from **sov87**'s `larp-weather-fix` (commit `4a675df`).
 - **GIMZZY larp v3.0.0** (`COPYRIGHT-GIMZZY.txt`, GPL-3.0-or-later):
   - Thread priority preservation (`LARP_RECORD_SIDE`), Windows wake-up priority boost (`LARP_PRIORITY_BOOST=keep`), console FTZ/DAZ denormal float flushing (`LARP_DENORMALS=flush`), bulk E-core pool helper (`LARP_BULK_CORES`), and `LARP_FIRST_DRAW`.
   - Write-combined heap page retention (`LARP_WC_KEEP`), small-block heap retention (`LARP_HEAPL_KEEP`), `LARP_MEMORY_SAVER` (credited by GIMZZY to **StarRock**, GPL-3.0), and shared-mode WASAPI audio buffer sizing (`LARP_AUDIO_DEVICE_MS`).
