@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.4`**) focused on **flat frame pacing, zero stutter, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
+**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.5`** + **`v1.2.6`** RT/descriptor/queue stability fixes) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
 
 > **Hardware note:** FUNK was built, tuned, and stress-tested on an **Intel Core Ultra 7 265KF (8 P-cores + 12 E-cores, no HT) + NVIDIA RTX 5070 Ti 16 GB + 32 GB DDR5**.
 > Public releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below!
@@ -13,7 +13,7 @@
 
 ## What's Inside FUNK
 
-FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and DualSense PRs) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
+FUNK combines **LarpCity `v1.2.5`** (+ **`v1.2.6`** RT/descriptor/queue/audio fixes) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
 
 ### Frame Pacing & Stutter Elimination
 - **Sub-ms hybrid frame pacer (`sleep_precise`) + 40 FPS indoor speed fix**: eliminates Windows timer-overshoot sawtooth (`28 ↔ 56 ms` swings) and clamps the frame pacer floor to the title's `frame_rate` setting (`30` / `40` / `60`) so 40 FPS mode never fast-forwards 1.5× in light indoor scenes (while preserving 30 FPS cutscenes).
@@ -24,10 +24,11 @@ FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and D
 - **Opt-in `reflex_sleep = off` (`LARP_REFLEX_SLEEP=0`)**: keeps Streamline DLSS Frame Generation + PCL markers active while eliminating pre-tick CPU bubbles.
 - **Hot-set pipeline pre-warmer + quad-variant fallback (`pipeline_wait_ms=0` / `pipeline_drop_ms=0` in `v1.2.1`)**: pre-warms gameplay PSOs on startup and waits cleanly for rare late compiles instead of dropping one-time sky/hair/tree/car LOD draws.
 
-### Controllers, Input & Stability (LarpCity `v1.2.4`)
+### Controllers, Input & Stability (LarpCity `v1.2.5` + FUNK `v1.3.0`)
+- **Controller & map mouse cursor fix (`v1.3.0`)**: in `Auto` mode, using a controller immediately hides the OS cursor and releases mouse capture so bumping your mouse never spins the camera; closing the world map or F10 menu hides/re-captures instantly without needing a mouse jiggle (click the game window anytime to hand back to KB+M).
 - **Full PS5 DualSense suite**: capacitive touchpad support, touchpad → View mapping, live F10 adaptive trigger intensity (Strong/Medium/Weak/Off), and live F10 light bar & USB haptics controls.
-- **Input & settings resilience**: F10 close never wedges input on stick drift/held keys, multi-key movement binds in `controls.ini`, UTF-16/ANSI `settings.ini` never wipes, and Italian translation added.
-- **Crash & hang fixes**: global atom table frame-1 hang, panic-safe `LoaderLock`, `XAsyncGetStatus` race, `VIEW_FINISH_GUARD` infinite-loop guard, duplicate migrated save slot fix, and Opus flush audio fix.
+- **Input & settings resilience**: presenter-window Raw Input routing (`#2772`), F10 close never wedges input on stick drift/held keys, multi-key movement binds in `controls.ini`, UTF-16/ANSI `settings.ini` never wipes, and Italian translation added.
+- **Crash, hang & audio fixes**: held queue waits/signals retain fence refs (`#3033`), spatial audio COM fallback (`#3179`), empty/sampler descriptor null-view safety (`#2493`/`#3196`), global atom table frame-1 hang, panic-safe `LoaderLock`, `XAsyncGetStatus` race, `VIEW_FINISH_GUARD` infinite-loop guard, duplicate migrated save slot fix, and Opus flush audio fix.
 
 ### CPU & Memory Stability
 - **Smart CPU topology placement (`cores = fast` auto-detect)**:
@@ -42,17 +43,20 @@ FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and D
 - **Blackwell / NVIDIA shader tuning**: `LARP_BVH_VEC16` (16B BVH loads decoupled from AMD waterfall loops), `LARP_NV_FAST_FLOAT`, `LARP_MEMORY_FAST_FAULT`, `LARP_BVH_SAME_PAGE`, `LARP_MESH_DYNAMIC_COUNTS`, `LARP_OPT_CFG_MERGE`.
 - **DLSS NaN/Inf guard** (`ZerefDragnee1l`): prevents pink/white blob glitches.
 - **Zero-recompile screen-effect toggles** (vignette, aim vignette, dark edges, DoF) + live F10 color grading + RTX 50-series 2×–6× MFG & Streamline HUD-less exclusion.
-- **GPU ray-tracing & Graphics-queue optimizations (`v1.2.0`–`v1.2.1`)**: `rt_fast_build = dynamic` (`PREFER_FAST_BUILD` on per-frame TLAS & updatable dynamic BLAS while keeping static world BLAS on `PREFER_FAST_TRACE`), scoped per-resource UAV barriers (**-78% RT build GPU time**, `4.64 -> 1.03 ms/f`), plus early copy-queue kicks (`LARP_EARLY_COPY_KICK`), `512 KiB` direct-queue upload fast path (`LARP_DIRECT_COPY_KB`), `tiles_fence` ping-pong elimination, and high-priority `copy_queue` to cut cross-queue GPU stalls.
-- **Opt-in Native Ultrawide Support (`v1.2.0`)**: native `2560x1080` (21:9), `3440x1440` (21:9), `3840x1600` (21:9), and `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
-- **Opt-in shader switches** in `options.ini`: `f16_native`, `interp_high_half`.
+- **Flicker-free Ray Tracing, Shadows & Geometry (`v1.3.0`)**:
+  - Full stock global `uav_barrier()` before and after `BuildRaytracingAccelerationStructure` (fixes `v1.2.0`/`v1.2.1` flashing trees, props, and RT shadow/GI flicker caused by omitted transient scratch barriers), with `rt_fast_build = off` and experimental copy-queue flags opt-in only.
+  - Upstream **LarpCity `v1.2.5` + `v1.2.6`** anti-flicker fixes: sparse tile unmaps ordered after copy-queue writes (`#2378`), enhanced barrier sync/access scope validation (`#2389`), Streamline FG reprojection/history resets (`#590`), lock-free readbacks seqlock fix (`#1774`), and full block scan when sizing packed RT index buffers (`#2282`).
+  - Complete `bin\shader-replace\` bundle (86 `.dxil` + 64 `.views` + 5 `.interface`) fixing reflective indoor floors and enabling full host DXR.
+- **Opt-in Native Ultrawide Support**: native `2560x1080` (21:9), `3440x1440` (21:9), `3840x1600` (21:9), and `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
+- **Opt-in experiments** in `options.ini` / env: `rt_fast_build` (`off`/`tlas`/`dynamic`/`all`), `f16_native`, `interp_high_half`, `LARP_DIRECT_COPY_KB`, `LARP_EARLY_COPY_KICK`.
 
 ---
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `funk-larp-v1.2.1-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
+1. **Unzip** `funk-larp-v1.3.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
    - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
-   - *Upgrading from `v1.0.0` / `v1.1.0`:* **replace your entire `bin\shader-replace\` folder** (v1.2.0+ includes all 86 `.dxil` + 64 `.views` + 5 `.interface` files, fixing indoor reflective floor glitches and unlocking full host RT!). Your saves & shader cache carry over automatically.
+   - *Upgrading from `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
 2. **Download official runtime DLLs:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub).
    - *Optional for RTX 40/50 Streamline MFG:* if you want NVIDIA Streamline Frame Generation (`fg_backend = streamline`), copy NVIDIA's `streamline\` folder (`sl.interposer.dll` + plugins) into `bin\streamline\`. Otherwise FUNK automatically uses built-in NGX DLSS Frame Generation!
 3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
@@ -70,7 +74,7 @@ FUNK combines **LarpCity `v1.2.4`** (160+ upstream performance, stability, and D
 | **AMD Ryzen 9 X3D (7950X3D / 9950X3D)** | `cores = fast` (auto-pins game to 3D V-Cache CCD), `recording_threads = 8` |
 | **RTX 5070 Ti / 5080 / 5090 / 4080 / 4090 (16 GB+)** | `kept_mips_mb = 2048`, `memory_waterfall = off`, `reflex_sleep = off` |
 | **8–12 GB GPUs (RTX 3070 / 4060 / 4070 / RX 6700)** | `kept_mips_mb = 512` (default) |
-| **AMD Radeon (RX 6000 / 7000 / 9000)** | `memory_waterfall = on`, `dlss_preset = default` (uses FSR automatically) |
+| **AMD Radeon (RX 6000 / 7000 / 9000)** | `memory_waterfall = off` (default — avoids RX 9070 XT `amdxc64.dll` compile crashes), `dlss_preset = default` (uses FSR automatically) |
 
 ### Recommended `settings.ini` for Locked 40 × 2× (80 FPS) on RTX 5070 Ti / 4080+
 Edit `%APPDATA%\funk-larp\data\7952987A\settings.ini` (or toggle live in the **F10** menu):

@@ -3319,9 +3319,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
-    // Unique destination acceleration-structure resources written in this batch,
-    // used for scoped post-build UAV barriers instead of a full-GPU NULL drain.
-    let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
     let mut batch_has_top = false;
     let mut batch_has_update = false;
     let mut batch_has_full_blas = false;
@@ -3421,13 +3418,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
-            {
-                use windows::core::Interface;
-                let raw = resource.as_raw();
-                if !dest_resources.iter().any(|r| r.as_raw() == raw) {
-                    dest_resources.push(resource.clone());
-                }
-            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3597,23 +3587,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // Pre-build barrier: non-rehydrate builds may read vertices written by
-    // skinning compute shaders earlier on this list (so keep a global UAV
-    // barrier there); static rehydrates only read static/decoded buffers and
-    // only need a scoped barrier on `copies._pool` if `writes` is non-empty.
-    let mut before: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
-    if !rehydrate {
-        before.push(uav_barrier());
-    } else if !writes.is_empty() {
-        before.push(uav_barrier_for(&ready.copies._pool));
-    }
+    // One global UAV barrier for the builds and position copies: both read what
+    // shaders wrote earlier on this list (skinned vertices), and a structure or
+    // copy written in place may have been read by a dispatch before it.
+    let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    if !before.is_empty() {
-        unsafe { l4.ResourceBarrier(&before) };
-    }
+    unsafe { l4.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3648,21 +3630,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // Scoped post-build UAV barriers on the actual written acceleration-structure
-        // slabs, position pool, and post-build buffer instead of a full-GPU NULL drain.
-        let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(dest_resources.len() + 2);
-        for r in &dest_resources {
-            after.push(uav_barrier_for(r));
-        }
-        if !writes.is_empty() {
-            after.push(uav_barrier_for(&ready.copies._pool));
-        }
-        if let Some(p) = &post {
-            after.push(uav_barrier_for(&p.resource));
-        }
-        if !after.is_empty() {
-            l4.ResourceBarrier(&after);
-        }
+        // Global post-build UAV barrier: required because title-supplied `job.scratch`
+        // lives in the title's transient alias pool and is immediately reused by
+        // culling, indirect draw, shadow, and GI shaders after RT builds finish.
+        l4.ResourceBarrier(&[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
