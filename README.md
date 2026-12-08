@@ -57,9 +57,12 @@ FUNK combines **LarpCity `v1.2.5`** (+ **`v1.2.6`** RT/descriptor/queue/audio fi
 1. **Unzip** `funk-larp-v1.3.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
    - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
    - *Upgrading from `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
-2. **Download official runtime DLLs:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub).
+2. **Download official runtime DLLs & apply NVIDIA crash fix:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub, and offers to raise NVIDIA's shader heap from 512 MiB to 2048/1024 MiB so you don't hit `exit -2005270523` / `0x887A0005` crashes after the loading screen).
+   - *NVIDIA `0x887A0005` (`-2005270523`) crash fix:* if you skipped the prompt during setup or upgraded from an older version, double-click **`fix-nvidia-crash.cmd`** once (sets `bin\larp.exe nv-profile --mb 2048`, or `1024` on 8–10 GB cards). You can also check/change it live in **F10**.
    - *Optional for RTX 40/50 Streamline MFG:* if you want NVIDIA Streamline Frame Generation (`fg_backend = streamline`), copy NVIDIA's `streamline\` folder (`sl.interposer.dll` + plugins) into `bin\streamline\`. Otherwise FUNK automatically uses built-in NGX DLSS Frame Generation!
-3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
+3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440, or **`play-series-s.cmd`** on 8–12 GB GPUs). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
+   - **Screen tearing without Frame Gen:** set `vsync = on` in `options.ini` (`off` by default for lowest latency with G-SYNC / Frame Gen).
+   - **8–12 GB GPUs hitting `0x887A0005`:** use **`play-series-s.cmd`** and set `stream_budget = 2500` in `options.ini`.
    - **Intel i9 (12900K/13900K/14900K) & AMD Ryzen users:** you can use the same `play-1440p.cmd` / `play-1080p.cmd` — `cores = fast` auto-detects your CPU! Dedicated **`play-i9-ryzen.cmd`** and **`play-hybrid-ultra.cmd`** launchers are also included if you want to override placement explicitly.
 
 ---

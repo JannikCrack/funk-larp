@@ -14834,6 +14834,37 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+/// Whether the user opted into V-Sync (`LARP_VSYNC=1|on|true`, default OFF).
+fn parse_vsync_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn vsync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_vsync_flag(std::env::var("LARP_VSYNC").ok().as_deref());
+        if on {
+            tracing::info!("present: V-Sync enabled (LARP_VSYNC=1); ALLOW_TEARING disabled");
+        }
+        on
+    })
+}
+
+/// Computes `(sync_interval, present_flags)` for `IDXGISwapChain::Present`.
+/// DXGI forbids `DXGI_PRESENT_ALLOW_TEARING` when `sync_interval != 0`, and
+/// Streamline DLSS-G requires `sync_interval = 0` (`REQUIRES_VSYNC_OFF`).
+fn effective_present_args(vsync: bool, streamline: bool, tearing: bool) -> (u32, DXGI_PRESENT) {
+    if vsync && !streamline {
+        (1, DXGI_PRESENT(0))
+    } else if tearing {
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    } else {
+        (0, DXGI_PRESENT(0))
+    }
+}
+
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
@@ -17583,7 +17614,12 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], streamline_hudless);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (sync_interval, flags) = effective_present_args(
+                    vsync_enabled(),
+                    streamline,
+                    TEARING.load(Ordering::Relaxed),
+                );
+                presented(p.swap_chain.Present(sync_interval, flags));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17653,8 +17689,9 @@ impl Host {
                     false
                 }
             };
+            let vsync = vsync_enabled();
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            TEARING.store(!vsync && !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -19150,6 +19187,30 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
 
 /// `LARP_CARD_WAIT=report|1` (cnf-extras): timed, sliced card waits with a removed-device check and a bound.
 mod cardwait;
+
+#[cfg(test)]
+mod vsync_tests {
+    use super::{effective_present_args, parse_vsync_flag};
+    use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING};
+
+    #[test]
+    fn vsync_flag_and_present_args_respect_dxgi_and_streamline_rules() {
+        assert!(!parse_vsync_flag(None));
+        assert!(!parse_vsync_flag(Some("0")));
+        assert!(!parse_vsync_flag(Some("off")));
+        assert!(parse_vsync_flag(Some("1")));
+        assert!(parse_vsync_flag(Some(" on ")));
+        assert!(parse_vsync_flag(Some("TRUE")));
+
+        // V-Sync off + tearing supported -> interval 0, ALLOW_TEARING.
+        assert_eq!(effective_present_args(false, false, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+        // V-Sync on + no Streamline -> interval 1, flags 0 (never ALLOW_TEARING).
+        assert_eq!(effective_present_args(true, false, true), (1, DXGI_PRESENT(0)));
+        assert_eq!(effective_present_args(true, false, false), (1, DXGI_PRESENT(0)));
+        // V-Sync on + Streamline active -> interval 0, flags 0 (TEARING already disabled).
+        assert_eq!(effective_present_args(true, true, false), (0, DXGI_PRESENT(0)));
+    }
+}
 
 #[cfg(test)]
 mod borderless_tests {

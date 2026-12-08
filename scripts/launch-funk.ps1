@@ -61,6 +61,7 @@ $opt = @{
     audio_reverb        = 'on'
     audio_lock          = 'off'
     display_mode        = 'borderless'
+    vsync               = 'off'
     shader_wait         = 'full'
     dualsense_triggers  = 'on'
     no_vignette         = 'on'
@@ -141,6 +142,7 @@ if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
 if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] }
 if ($opt['audio_lock'] -eq 'on') { $env:LARP_AUDIO_LOCK = '1' }
 if ($opt['display_mode'] -eq 'borderless') { $env:LARP_DISPLAY_MODE = 'borderless' }
+if ($opt['vsync'] -eq 'on') { $env:LARP_VSYNC = '1' }
 if ($opt['shader_wait'] -eq 'skip') { $env:LARP_PIPELINE_WAIT = '0' }
 if ($opt['dualsense_triggers'] -eq 'on') { $env:LARP_DS_TRIGGERS = '1' }
 if ($opt['no_vignette'] -eq 'on') { $env:LARP_NO_VIGNETTE = '1' }
@@ -185,13 +187,31 @@ if (-not $Intro) { $args_ += '-skipToIIS' }
 $exe = Join-Path $bin 'larp.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "Executable not found at $exe" }
 
+# Pre-flight read-only check for NVIDIA default 512 MiB shader heap (main cause of exit -2005270523 / 0x887A0005).
+$nvHeapDefault = $false
+try {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $nvOut = (& $exe nv-profile 2>&1) -join "`n"
+    $ErrorActionPreference = $prevPref
+    if ($LASTEXITCODE -eq 0 -and $nvOut -match 'not set \(the driver''s 512 MiB\)') {
+        $nvHeapDefault = $true
+    }
+} catch {}
+
 Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
 Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
-Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']))"
+Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
 Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), wait=$($opt['pipeline_wait_ms'])ms/drop=$($opt['pipeline_drop_ms'])ms"
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  log:        $log"
+if ($nvHeapDefault) {
+    Write-Host ''
+    Write-Host '  WARNING: NVIDIA shader heap is still at the default 512 MiB!' -ForegroundColor Yellow
+    Write-Host '  This commonly causes exit -2005270523 (0x887A0005 GPU Device Removed) after the loading screen.' -ForegroundColor Yellow
+    Write-Host '  Run fix-nvidia-crash.cmd once (or change NVIDIA shader heap in F10) to raise it to 2048 MiB.' -ForegroundColor Yellow
+}
 
 $p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -202,4 +222,18 @@ if (Test-Path -LiteralPath "$log.err") {
     Remove-Item -LiteralPath "$log.err" -Force
 }
 Write-Host "exit $($p.ExitCode)"
+if ($p.ExitCode -eq -2005270523 -or $p.ExitCode -eq -2005270522) {
+    Write-Host ''
+    Write-Host '====================================================================' -ForegroundColor Red
+    Write-Host " GPU Device Removed / Hung (exit $($p.ExitCode) / 0x887A0005)" -ForegroundColor Red
+    Write-Host '====================================================================' -ForegroundColor Red
+    if ($nvHeapDefault) {
+        Write-Host ' Your NVIDIA driver shader heap is still at 512 MiB.' -ForegroundColor Yellow
+        Write-Host ' Fix: run fix-nvidia-crash.cmd (sets larp.exe nv-profile --mb 2048, or 1024 on 8 GB cards).' -ForegroundColor Yellow
+    } else {
+        Write-Host ' NVIDIA: run fix-nvidia-crash.cmd (larp.exe nv-profile --mb 2048, or 1024 on 8 GB cards).' -ForegroundColor Yellow
+    }
+    Write-Host ' 8-12 GB VRAM / AMD: try play-series-s.cmd and set stream_budget = 2500 in options.ini.' -ForegroundColor Yellow
+    Write-Host " Log saved to: $log" -ForegroundColor Cyan
+}
 exit $p.ExitCode

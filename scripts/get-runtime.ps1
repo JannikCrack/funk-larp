@@ -150,4 +150,44 @@ if ($Dlss) {
 }
 
 Write-Host ''
+# --- Optional NVIDIA shader-heap fix (prevents 0x887A0005 after loading screen) ---
+$larpExe = Join-Path $Target 'larp.exe'
+if (Test-Path $larpExe) {
+    try {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $nvStatus = (& $larpExe nv-profile 2>&1) -join "`n"
+        $nvExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevPref
+        if ($nvExit -eq 0 -and $nvStatus -match 'not set \(the driver''s 512 MiB\)') {
+            # Pick 2048 MiB for >=11 GB VRAM cards, 1024 MiB for 8-10 GB cards.
+            $recMb = 2048
+            try {
+                $vramBytes = (Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DriverDesc -match 'NVIDIA' -and $_. 'HardwareInformation.qwMemorySize' } |
+                    Select-Object -ExpandProperty 'HardwareInformation.qwMemorySize' |
+                    Measure-Object -Maximum).Maximum
+                if ($vramBytes -and $vramBytes -lt 11GB) { $recMb = 1024 }
+            } catch {}
+            Write-Host 'NVIDIA GPU detected with the default 512 MiB shader heap.' -ForegroundColor Yellow
+            Write-Host 'This causes exit -2005270523 (0x887A0005 GPU Device Removed) after the loading screen.' -ForegroundColor Yellow
+            $ans = Read-Host "Apply the recommended $recMb MiB NVIDIA shader heap fix now via Admin prompt? [Y/n]"
+            if (-not $ans -or $ans.Trim().ToLowerInvariant().StartsWith('y')) {
+                try {
+                    Start-Process -FilePath $larpExe -ArgumentList "nv-profile --mb $recMb" -Verb RunAs -Wait
+                    $ErrorActionPreference = 'Continue'
+                    $after = (& $larpExe nv-profile 2>&1) -join "`n"
+                    $ErrorActionPreference = $prevPref
+                    Write-Host $after -ForegroundColor Cyan
+                } catch {
+                    Write-Host 'Admin prompt was skipped or cancelled. You can run fix-nvidia-crash.cmd anytime.' -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host 'Skipped. You can run fix-nvidia-crash.cmd anytime (or change it in F10).' -ForegroundColor Yellow
+            }
+            Write-Host ''
+        }
+    } catch {}
+}
+
 Write-Host 'Runtime setup complete! You can now launch play-1440p.cmd or play-1080p.cmd.' -ForegroundColor Green
