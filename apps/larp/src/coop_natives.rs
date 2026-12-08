@@ -150,6 +150,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + TICK_RVA, &TICK_ENTRY, &[], tick_hook as *const () as usize, &ORIG_TICK) } {
         Ok(()) => {
             BASE.store(base, Ordering::Release);
+            crate::coop_engine::check(base);
             tracing::info!("coop: script tick at title+{TICK_RVA:#x}, {} natives checked (F11: native test)", ALL.len());
         }
         Err(e) => tracing::warn!("coop: script tick at title+{TICK_RVA:#x} not hooked: {e}; co-op stays off"),
@@ -530,6 +531,10 @@ mod tests {
         for n in ALL {
             let o = file_off(n.rva).unwrap_or_else(|| panic!("{} not in a section", n.name));
             assert!(handler_matches(&exe[o..o + 0x100], n.id), "{} at {:#x} is not id {:#018x}", n.name, n.rva, n.id);
+        }
+        for s in crate::coop_engine::ALL {
+            let o = file_off(s.rva).unwrap_or_else(|| panic!("{} not in a section", s.name));
+            assert!(crate::coop_engine::site_matches(&exe[o..], *s), "{} at {:#x} differs", s.name, s.rva);
         }
         let o = file_off(TICK_RVA).unwrap();
         assert_eq!(exe[o..o + TICK_ENTRY.len()], TICK_ENTRY);

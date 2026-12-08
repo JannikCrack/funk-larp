@@ -12,6 +12,9 @@ mod coop;
 // Script natives and the per-frame script tick (`LARP_COOP=1`, build 1.0.2.1).
 #[allow(dead_code)]
 mod coop_natives;
+// Direct engine calls for creating the friend's car (ported from Z-ROX, `LARP_COOP=1`).
+#[allow(dead_code)]
+mod coop_engine;
 // Headless coop.rs <-> real relay test (ignored unless LARP_COOP_TEST_SERVER[_EXE] is set).
 #[cfg(test)]
 mod coop_live_test;

@@ -464,11 +464,11 @@ impl RemoteEntities {
             (cur, want) => {
                 if let Some((h, ..)) = cur {
                     self.veh = None;
+                    // Out of the car first (the game will not delete a car a story character sits in).
+                    game.set_entity_transform(ped, target, target_heading);
                     if game.entity_exists(h) {
                         game.delete_vehicle(h);
                     }
-                    // Out of the car, where the friend is now.
-                    game.set_entity_transform(ped, target, target_heading);
                     self.shown_pos = target;
                     self.walking = false;
                 }
@@ -566,16 +566,18 @@ impl RemoteEntities {
             game.remove_blip(b);
         }
         self.walking = false;
-        // Vehicle first so the ped is not left sitting in it.
-        if let Some((h, ..)) = self.veh.take()
-            && game.entity_exists(h)
-        {
-            game.delete_vehicle(h);
-        }
+        // The ped first: parking it takes it out of the car, which the game
+        // then lets go of (it keeps a car a story character sits in).
+        let veh = self.veh.take();
         if let Some((h, _)) = self.ped.take()
             && game.entity_exists(h)
         {
             game.release_ped(h);
+        }
+        if let Some((h, ..)) = veh
+            && game.entity_exists(h)
+        {
+            game.delete_vehicle(h);
         }
     }
 }
@@ -672,7 +674,8 @@ pub fn active() -> bool {
 /// with SET_ENTITY_HEADING, made undamageable while lent, and parked back
 /// where it was on release. The lend is written to `coop-lent.txt`, so a
 /// crash or a close mid-session is undone on the next co-op launch. Not
-/// available: creating a car (one nearby is borrowed instead).
+/// The friend's car is created for real through `coop_engine` (ported from
+/// Z-ROX) when its sites check out; otherwise a nearby car is borrowed.
 /// Walk/run uses TASK_GO_TO_COORD_ANY_MEANS (`LARP_COOP_ANIM=0` turns it off).
 /// `GET_CLOSEST_VEHICLE` search radius (m) and flags (70: the value GTA V's
 /// scripts use for "any ordinary vehicle").
@@ -682,6 +685,118 @@ const BORROW_FLAGS: i32 = 70;
 const BLIP_STYLE_FRIENDLY: u32 = 0xFAAB_68A9;
 const BLIP_STYLE_OBJECTIVE: u32 = 0x1857_A152;
 static LAST_BORROW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Real car spawning (`coop_engine`): the model being streamed in, params
+/// blocks the world still points at, cars waiting for their physics, and the
+/// cars we created.
+#[derive(Default)]
+struct Spawner {
+    /// Model key, model id, request word, since.
+    request: Option<(u64, u32, u16, Instant)>,
+    params: Vec<(Box<crate::coop_engine::VehicleParams>, Instant)>,
+    /// `CVehicle*`, its handle, since.
+    wake: Vec<(usize, Handle, Instant)>,
+    ours: Vec<(Handle, usize)>,
+    /// Models that cannot be spawned (unknown, never streamed in, refused): borrowed instead.
+    no: Vec<u64>,
+}
+static SPAWNER: Mutex<Spawner> = Mutex::new(Spawner { request: None, params: Vec::new(), wake: Vec::new(), ours: Vec::new(), no: Vec::new() });
+/// Give up streaming a car model after this long and borrow one instead.
+const MODEL_WAIT: Duration = Duration::from_secs(8);
+/// Stop waiting for a new car's physics instance after this long.
+const PHYSICS_WAIT: Duration = Duration::from_secs(5);
+
+enum Spawn {
+    Made(Handle),
+    /// The model is streaming in: try again next tick.
+    Wait,
+    /// Not possible: borrow a car.
+    No,
+}
+
+fn spawn_real_vehicle(model: u64, pos: [f32; 3], heading: f32) -> Spawn {
+    use crate::coop_engine as e;
+    if !e::available() || model == 0 {
+        return Spawn::No;
+    }
+    let mut sp = SPAWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if sp.no.contains(&model) {
+        return Spawn::No;
+    }
+    let Some(id) = e::vehicle_model_id(model) else {
+        tracing::info!("coop: {model:#x} is not a vehicle model here; borrowing a car");
+        sp.no.push(model);
+        return Spawn::No;
+    };
+    if !e::model_loaded(id) {
+        match sp.request {
+            Some((m, _, _, since)) if m == model => {
+                if since.elapsed() > MODEL_WAIT {
+                    tracing::warn!("coop: car model {model:#x} did not stream in; borrowing a car");
+                    if let Some((.., w, _)) = sp.request.take() {
+                        e::release_request(w);
+                    }
+                    sp.no.push(model);
+                    return Spawn::No;
+                }
+            }
+            _ => {
+                if let Some((.., w, _)) = sp.request.take() {
+                    e::release_request(w);
+                }
+                let w = e::request_model(id);
+                sp.request = Some((model, id, w, Instant::now()));
+            }
+        }
+        return Spawn::Wait;
+    }
+    let created = e::create_vehicle(id, pos, heading.to_radians());
+    if let Some((m, _, w, _)) = sp.request
+        && m == model
+    {
+        e::release_request(w);
+        sp.request = None;
+    }
+    let Some((ptr, params)) = created else {
+        tracing::warn!("coop: the game refused to create car {model:#x}; borrowing one");
+        sp.no.push(model);
+        return Spawn::No;
+    };
+    if let Some(p) = params {
+        sp.params.push((p, Instant::now()));
+    }
+    // SAFETY: just created, live.
+    let h = unsafe { e::script_handle(ptr) };
+    sp.wake.push((ptr, h, Instant::now()));
+    sp.ours.push((h, ptr));
+    tracing::info!("coop: spawned friend's car {model:#x} as {h}");
+    Spawn::Made(h)
+}
+
+/// Each tick: free params blocks the world is done with, and add new cars to
+/// the world once their physics is attached.
+fn service_spawner() {
+    use crate::coop_engine as e;
+    if !e::available() {
+        return;
+    }
+    let mut sp = SPAWNER.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(i) = sp.params.iter().position(|(_, t)| t.elapsed() >= e::PARAMS_KEEP) {
+        let (p, _) = sp.params.swap_remove(i);
+        p.cleanup();
+    }
+    sp.wake.retain(|&(ptr, h, since)| {
+        if e::entity_of(h) != ptr {
+            return false; // gone
+        }
+        // SAFETY: the handle still resolves to the car we created, so it is live.
+        if unsafe { e::add_to_world_and_wake(ptr) } {
+            return false;
+        }
+        since.elapsed() < PHYSICS_WAIT
+    });
+    sp.ours.retain(|&(h, ptr)| e::entity_of(h) == ptr);
+}
 
 /// `LARP_COOP_ANIM=0` turns walk/run tasks off (the ped is then placed every frame).
 fn walk_enabled() -> bool {
@@ -752,6 +867,7 @@ fn put_back(ped: Handle, l: Lent) {
 impl CoopGame for NativeGame {
     fn housekeeping(&mut self) {
         use crate::coop_natives as n;
+        service_spawner();
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
         let rec = *stale.get_or_insert_with(|| {
             let l = lent_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| Lent::from_line(&s));
@@ -868,6 +984,12 @@ impl CoopGame for NativeGame {
         if !s.vehicle.is_none() && n::exists(s.vehicle) && s.vehicle_model == model && dist(s.pos, pos) < 10.0 {
             return Some(s.vehicle);
         }
+        // A real car of the friend's model, when the engine path checked out.
+        match spawn_real_vehicle(model, pos, heading) {
+            Spawn::Made(h) => return Some(h),
+            Spawn::Wait => return None,
+            Spawn::No => {}
+        }
         // Otherwise borrow a nearby car (at most one search a second).
         let mut last = LAST_BORROW.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -893,8 +1015,19 @@ impl CoopGame for NativeGame {
     }
 
     fn delete_vehicle(&mut self, veh: Handle) {
-        // Cannot delete what the game's scripts own: leave it where the friend left it.
-        tracing::info!("coop: friend left car {veh}");
+        let mut sp = SPAWNER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = sp.ours.iter().position(|&(h, _)| h == veh) else {
+            // A borrowed car: leave it where the friend left it.
+            tracing::info!("coop: friend left car {veh}");
+            return;
+        };
+        let (_, ptr) = sp.ours.swap_remove(i);
+        sp.wake.retain(|&(p, ..)| p != ptr);
+        if crate::coop_engine::entity_of(veh) == ptr {
+            // SAFETY: the handle still resolves to the car we created, so it is live.
+            let gone = unsafe { crate::coop_engine::delete_vehicle(ptr) };
+            tracing::info!("coop: friend's spawned car {veh} {}", if gone { "deleted" } else { "kept (the game refused)" });
+        }
     }
 
     fn local_seat_in(&mut self, veh: Handle) -> Option<i8> {
