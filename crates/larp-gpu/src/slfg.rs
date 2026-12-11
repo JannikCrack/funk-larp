@@ -81,6 +81,11 @@ pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+        if skodar_mode() {
+            tracing::info!("Skodar-compatible mode: using shared Streamline backend with title-camera constants");
+        } else if gimzzy_mode() {
+            tracing::info!("Gimzzy-compatible FG: static camera, retained input pool and recovery watchdog");
+        }
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
@@ -91,9 +96,21 @@ pub fn backend_streamline() -> bool {
 /// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
 /// [`larp_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
-    let backends = ["ngx", "streamline", "sl"];
+    let backends = ["ngx", "streamline", "sl", "skodar", "gimzzy"];
     let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
-    matches!(backend, Some("streamline" | "sl"))
+    matches!(backend, Some("streamline" | "sl" | "skodar" | "gimzzy"))
+}
+
+/// Skodar-compatible startup mode (shared Streamline transport, not a second interposer).
+pub(crate) fn skodar_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_BACKEND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("skodar")))
+}
+
+/// Gimzzy-inspired startup profile, sharing the existing Streamline transport.
+pub(crate) fn gimzzy_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_BACKEND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("gimzzy")))
 }
 
 /// [`prefer`] was called.
@@ -833,6 +850,10 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    // Gimzzy-inspired recovery: one real frame per present while FG is on.
+    stuck_presents: u32,
+    recovery_tries: u32,
+    restart_pending: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -854,9 +875,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let requested = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    if requested == 0 {
+        state.stuck_presents = 0;
+        state.recovery_tries = 0;
+        state.restart_pending = false;
+    }
+    let restarting = gimzzy_mode() && std::mem::take(&mut state.restart_pending);
+    // One ordinary present without FG, followed by a fresh set of tags and constants.
+    let wanted = if restarting { 0 } else { requested };
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -868,12 +897,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
+        crate::dlssfg::clear_streamline_camera();
         once!(warn, frame, "Streamline: no frame token");
         switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // Gimzzy Skodar does not tag HUD-less color. Allow an explicit A/B override.
+    let use_hudless = !gimzzy_mode() || std::env::var("LARP_GIMZZY_HUDLESS").is_ok_and(|v| v.trim() == "1");
     let hudless = hudless.filter(|h| {
+        if !use_hudless { return false; }
         // Streamline requires BUFFER_HUDLESS_COLOR to match the back buffer dimensions.
         // SAFETY: a live D3D12 texture.
         let desc = unsafe { h.GetDesc() };
@@ -936,7 +969,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(Box::new((f.keep, hudless)));
-        let keep_max = buffers().max(4) as usize + 2;
+        let keep_max = if gimzzy_mode() { 8usize.max(buffers() as usize + 2) } else { buffers().max(4) as usize + 2 };
         if state.kept.len() > keep_max {
             state.kept.remove(0);
         }
@@ -944,6 +977,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
+    } else {
+        state.stuck_presents = 0;
+        crate::dlssfg::clear_streamline_camera();
     }
 }
 
@@ -1066,6 +1102,24 @@ pub(crate) fn after_present() {
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    if gimzzy_mode() {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_mut().filter(|s| s.on) {
+            if state.num_frames_actually_presented >= 2 {
+                s.stuck_presents = 0;
+                s.recovery_tries = 0;
+            } else {
+                s.stuck_presents = s.stuck_presents.saturating_add(1);
+                let threshold = if s.recovery_tries < 3 { 90 } else { 900 };
+                if s.stuck_presents >= threshold {
+                    s.stuck_presents = 0;
+                    s.recovery_tries = s.recovery_tries.saturating_add(1);
+                    s.restart_pending = true;
+                    tracing::warn!(tries = s.recovery_tries, status = state.status, "Gimzzy-compatible FG: no generated frames; scheduling a one-present restart");
+                }
+            }
+        }
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1078,6 +1132,7 @@ pub(crate) fn after_present() {
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
+    crate::dlssfg::clear_streamline_camera();
     if !live() {
         return;
     }
@@ -1157,6 +1212,10 @@ mod tests {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
         assert!(asks("sl"));
+        assert!(asks("skodar"));
+        assert!(asks("SKODAR"));
+        assert!(asks("gimzzy"));
+        assert!(asks("GIMZZY"));
         assert!(asks("SL"));
         assert!(asks(" Streamline\r"));
         assert!(!asks_streamline(None), "unset");

@@ -118,9 +118,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline"), ("skodar", "Skodar-compatible"), ("gimzzy", "Gimzzy-compatible")],
         first: Some("LARP_FG_BACKEND"),
     },
+    Start { key: "fg_camera_matrices", store: Store::Menu, values: &[("auto", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")], first: Some("LARP_SKODAR_CAMERA") },
+    Start { key: "fg_camera_motion", store: Store::Menu, values: &[("auto", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")], first: Some("LARP_SLFG_CAMERA") },
+    Start { key: "fg_dilated_motion", store: Store::Menu, values: &[("auto", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")], first: Some("LARP_SLFG_DILATED") },
+    Start { key: "fg_jittered_motion", store: Store::Menu, values: &[("auto", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")], first: Some("LARP_SLFG_JITTERED") },
+    Start { key: "fg_hudless", store: Store::Menu, values: &[("auto", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")], first: Some("LARP_GIMZZY_HUDLESS") },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
@@ -289,6 +294,14 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
+    }
+    // Show effective launcher overrides rather than a misleading saved/default value.
+    if o.key.starts_with("fg_") && fixed(i) {
+        if let Some(first) = o.first {
+            if let Ok(value) = std::env::var(first) {
+                if let Some(at) = o.values.iter().position(|(v, _)| *v == value.as_str()) { return at; }
+            }
+        }
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),

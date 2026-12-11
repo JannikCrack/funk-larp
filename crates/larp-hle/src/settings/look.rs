@@ -131,6 +131,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.fg_metadata", &["+fg_camera_matrices", "+fg_camera_motion", "+fg_dilated_motion", "+fg_jittered_motion", "+fg_hudless"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],

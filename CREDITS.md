@@ -43,3 +43,15 @@ FUNK releases do not bundle unlicensed third-party binaries. `scripts/get-runtim
 - **AMD FidelityFX SDK 2.4.0** (Advanced Micro Devices, signed & SHA-256 pinned)
 - **NVIDIA DLSS SDK 310.9.16** (NVIDIA Corporation, signed & SHA-256 pinned)
 - **mimalloc** (Microsoft, MIT license, compiled from crates.io)
+
+## RTX 20/30 Edition additions (v1.3.1-ampere-beta.1)
+
+The original FUNK credits above are preserved. Additional thanks to:
+
+- [funkyraptorzz/funk-larp](https://github.com/funkyraptorzz/funk-larp/releases/tag/v1.3.1) and contributors: distribution and performance foundation.
+- [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot), larp-dilih 1.2.4.2, and its Skodar contributors: reference for current/previous camera transforms. Skodar's lineage includes TrustNo1/Darner's Streamline implementation.
+- GIMZZY Larp V4.0.4 contributors: supplied GPL-3.0-or-later reference source; static camera reprojection, separate retained input textures, motion-vector metadata and recovery logic informed our independently adapted shared-Streamline mode. Not a complete Skodar port. See COPYRIGHT-GIMZZY.txt for the original reference notice.
+- Community author(s) of the supplied Skodar-Camera-Reprojection.md: diagnostic guide (author not identified in the file). Thanks to ashvx and NEVAR for the dilated/jittered motion discussion. Their suggested toggle combination remains unverified here.
+- [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) (Michael Robles and contributors): optional third-party v1.7.3 DLL, fetched directly from upstream only after consent, not bundled. Original code is MIT; [third-party notices](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md) identify Intel-derived XeSS data and other components under separate terms. No redistribution rights for those data are assumed.
+
+New code is part of this GPL-3.0-or-later fork. All upstream project authors remain credited; no claim of authorship of their original work is made.

@@ -4,6 +4,8 @@ param(
     [switch]$Intro,
     [switch]$SeriesS,
     [switch]$Profile,
+    [switch]$SafeFsr,
+    [switch]$ManualFg,
     [string]$Resolution,
     [string]$FrameRate,
     [string]$Cores,
@@ -12,14 +14,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
-
-# Verify runtime DLLs are installed (D3D12 Agility SDK).
-$d3d12Core = Join-Path $bin 'D3D12\D3D12Core.dll'
-if (-not (Test-Path -LiteralPath $d3d12Core)) {
-    Write-Host 'Runtime DLLs not found yet! Please run setup-runtime.cmd first.' -ForegroundColor Yellow
-    Write-Host "Expected: $d3d12Core"
-    exit 1
-}
 
 # Prompt for game folder on first run if game-dir.txt does not exist.
 $gameFile = Join-Path $here 'game-dir.txt'
@@ -44,7 +38,14 @@ $opt = @{
     frame_rate          = 'default'
     recording_threads   = '8'
     cores               = 'fast'
-    fg_backend          = 'streamline'
+    fg_backend          = 'auto'
+    fg_profile          = 'auto'
+    mfg_unlocker        = 'auto'
+    fg_camera_matrices  = 'auto'
+    fg_camera_motion    = 'auto'
+    fg_dilated_motion   = 'auto'
+    fg_jittered_motion  = 'auto'
+    fg_hudless          = 'auto'
     dlss_preset         = 'default'
     descriptor_stripes  = '1'
     pipeline_wait_ms    = '0'
@@ -132,13 +133,84 @@ if ($opt['data_dir'] -in @('portable', 'local')) {
 
 # Core & runtime setup.
 $env:LARP_CORES = $opt['cores']
-$slInterposer = Join-Path $bin 'streamline\sl.interposer.dll'
-if ($opt['fg_backend'] -eq 'streamline' -and (Test-Path -LiteralPath $slInterposer)) {
-    $env:LARP_FG_BACKEND = 'streamline'
-    $env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'
-} elseif ($opt['fg_backend'] -eq 'ngx') {
-    $env:LARP_FG_BACKEND = 'ngx'
+# Automatic GPU profile and official runtime setup.
+. (Join-Path $bin 'fg-profile.ps1')
+$names = @()
+try { $names = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -ExpandProperty Name) } catch { Write-Warning 'GPU detection unavailable; external mod is not enabled automatically.' }
+$gpuClass = Get-FunkGpuClass -Names $names
+$backend = $opt['fg_backend']
+$mode = $opt['mfg_unlocker']
+if ($backend -notin @('auto','ngx','streamline','skodar','gimzzy')) { throw "Invalid fg_backend: $backend" }
+if ($mode -notin @('auto','0','1','off','on')) { throw "Invalid mfg_unlocker: $mode" }
+if ($opt['fg_profile'] -notin @('auto','manual')) { throw 'fg_profile must be auto or manual' }
+$wantUnlocker = (-not $SafeFsr) -and ($mode -in @('1','on') -or ($mode -eq 'auto' -and $gpuClass -eq 'rtx20-30'))
+$unlocker = $null
+if ($wantUnlocker -and $backend -ne 'ngx') {
+    $consent = Join-Path $here 'mfg-consent.txt'
+    $accepted = $mode -in @('1','on')
+    if (-not $accepted) {
+        if (Test-Path -LiteralPath $consent -PathType Leaf) { $accepted = (Get-Content -LiteralPath $consent -TotalCount 1).Trim() -eq 'yes' }
+        else {
+            Write-Host 'RTX 20/30 DLSS FG is unofficial. Optional third-party MFG-Unlocker v1.7.3 will be fetched from dashdogy and loaded into FUNK. SHA256 integrity checks are not a security audit. Decline for FSR 2x.' -ForegroundColor Yellow
+            $answer = Read-Host 'Allow official MFG-Unlocker download and use? [y/N]'
+            $accepted = $answer -match '^(?i:y|yes)$'
+            Set-Content -LiteralPath $consent -Value $(if ($accepted) { 'yes' } else { 'no' }) -Encoding ASCII
+        }
+    }
+    if ($accepted) {
+        try {
+            $unlocker = Get-FunkVerifiedMfg $bin
+            if (-not $unlocker) { $unlocker = Install-FunkMfg $bin }
+        } catch { Write-Warning "MFG setup failed; falling back on RTX 20/30. $($_.Exception.Message)" }
+    }
 }
+if ($backend -eq 'auto') { $backend = if ($gpuClass -eq 'rtx20-30' -and $unlocker) { 'gimzzy' } else { 'ngx' } }
+if ($SafeFsr -or ($gpuClass -eq 'rtx20-30' -and -not $unlocker)) { $backend = 'ngx' }
+if ($SafeFsr) { $unlocker = $null }
+$env:LARP_MFG_UNLOCKER = '0'
+if ($unlocker -and $backend -ne 'ngx') { $env:LARP_MFG_UNLOCKER = '1'; $env:LARP_MFG_UNLOCKER_DLL = $unlocker }
+$wantNvidia = @($names | Where-Object { $_ -match '(?i)\bNVIDIA\b' }).Count -gt 0 -or $backend -in @('streamline','skodar','gimzzy')
+$required = @('D3D12\D3D12Core.dll','SDL3.dll','fsr\amd_fidelityfx_loader_dx12.dll')
+if ($wantNvidia -and -not $SafeFsr) { $required += 'dlss\nvngx_dlss.dll' }
+if ($backend -in @('streamline','skodar','gimzzy')) { $required += @('streamline\sl.interposer.dll','streamline\sl.common.dll','streamline\sl.dlss_g.dll','streamline\sl.reflex.dll','streamline\sl.pcl.dll','streamline\nvngx_dlssg.dll') }
+$missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })
+if ($missing.Count -gt 0) {
+    Write-Host 'First-run setup: fetching missing official runtime files.' -ForegroundColor Cyan
+    $setupArgs = @{ Target = $bin }
+    if ($wantNvidia -and -not $SafeFsr) { $setupArgs['Dlss'] = $true }
+    & (Join-Path $bin 'get-runtime.ps1') @setupArgs
+    $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })
+    if ($missing.Count -gt 0) { throw "Runtime setup incomplete: $($missing -join ', '). Try Play-FSR-Safe.cmd." }
+}
+$env:LARP_FG_BACKEND = $backend
+if ($backend -in @('streamline','skodar','gimzzy')) { $env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline' }
+if ($SafeFsr -or (-not $ManualFg -and $opt['fg_profile'] -eq 'auto')) {
+    if ($SafeFsr -or $gpuClass -eq 'fsr' -or ($gpuClass -eq 'rtx20-30' -and -not $unlocker)) {
+        $env:LARP_FRAME_GENERATOR = 'fsr'
+        $env:LARP_UPSCALER = 'fsr'
+        $env:LARP_FRAME_GENERATION = '2x'
+        $env:LARP_UPSCALER_SCALE = 'balanced'
+    } elseif ($gpuClass -in @('rtx20-30','rtx40-50')) {
+        $env:LARP_FRAME_GENERATOR = 'dlss'
+        $env:LARP_UPSCALER = 'dlss'
+        $env:LARP_FRAME_GENERATION = '2x'
+        $env:LARP_UPSCALER_SCALE = 'balanced'
+        $env:LARP_REFLEX = 'on'
+    }
+}
+$motionFlags = @{
+    fg_camera_matrices = 'LARP_SKODAR_CAMERA'
+    fg_camera_motion = 'LARP_SLFG_CAMERA'
+    fg_dilated_motion = 'LARP_SLFG_DILATED'
+    fg_jittered_motion = 'LARP_SLFG_JITTERED'
+    fg_hudless = 'LARP_GIMZZY_HUDLESS'
+}
+foreach ($key in $motionFlags.Keys) {
+    $value = $opt[$key]
+    if ($value -notin @('auto','on','off','1','0')) { throw "Invalid $key : $value" }
+    if ($value -ne 'auto') { Set-Item -Path ("env:" + $motionFlags[$key]) -Value $(if ($value -in @('on','1')) { '1' } else { '0' }) }
+}
+Write-Host "GPU profile: $gpuClass, backend: $backend, verified external unlocker: $([bool]$unlocker)" -ForegroundColor Cyan
 if (Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = Join-Path $bin 'dlss' }
 if (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll')) { $env:LARP_FSR_PATH = Join-Path $bin 'fsr' }
 $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace'
@@ -219,7 +291,7 @@ try {
     }
 } catch {}
 
-Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
+Write-Host 'FUNK RTX 20/30 Edition (Windows x64 beta)' -ForegroundColor Cyan
 Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
 Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
 Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), wait=$($opt['pipeline_wait_ms'])ms/drop=$($opt['pipeline_drop_ms'])ms"

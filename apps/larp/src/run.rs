@@ -883,7 +883,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 23] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -931,7 +931,17 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("fg_backend", "LARP_FG_BACKEND", |v| match v {
+            "streamline" => Some("streamline"),
+            "skodar" => Some("skodar"),
+            "gimzzy" => Some("gimzzy"),
+            _ => None,
+        }),
+        ("fg_camera_matrices", "LARP_SKODAR_CAMERA", |v| match v { "0" => Some("0"), "1" => Some("1"), _ => None }),
+        ("fg_camera_motion", "LARP_SLFG_CAMERA", |v| match v { "0" => Some("0"), "1" => Some("1"), _ => None }),
+        ("fg_dilated_motion", "LARP_SLFG_DILATED", |v| match v { "0" => Some("0"), "1" => Some("1"), _ => None }),
+        ("fg_jittered_motion", "LARP_SLFG_JITTERED", |v| match v { "0" => Some("0"), "1" => Some("1"), _ => None }),
+        ("fg_hudless", "LARP_GIMZZY_HUDLESS", |v| match v { "0" => Some("0"), "1" => Some("1"), _ => None }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),

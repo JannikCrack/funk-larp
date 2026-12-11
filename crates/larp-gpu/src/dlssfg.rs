@@ -792,6 +792,12 @@ struct Inputs {
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
+// Gimzzy-inspired bounded pool. Only reuse slots not held by a pending
+// command list, submitted frame or Streamline's retained input history.
+// This is an ownership guard, not a substitute for Streamline GPU fences.
+const FG_POOL_MAX: usize = 12;
+static FG_POOL: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
 static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
@@ -799,6 +805,22 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+// Previous valid title camera for the Streamline path only.
+static STREAMLINE_VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+pub(crate) fn clear_streamline_camera() {
+    *held(&STREAMLINE_VIEW) = None;
+}
+
+fn skodar_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SKODAR_CAMERA").or_else(|_| std::env::var("LARP_SLFG_MATRICES")).map_or_else(|_| crate::slfg::skodar_mode(), |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""));
+        tracing::info!(on, "Streamline: title camera reprojection (experimental)");
+        on
+    })
+}
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -857,8 +879,21 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    let pooled = crate::slfg::gimzzy_mode();
+    let mut pool = held(&FG_POOL);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    if pooled {
+        if let Some(copies) = pool.iter().find(|c| Arc::strong_count(c) == 1 && c.made_for == [depth_key, vectors_key]) {
+            return Some(copies.clone());
+        }
+        // Drop unused incompatible allocations before making a new pair.
+        pool.retain(|c| Arc::strong_count(c) != 1);
+        if pool.len() >= FG_POOL_MAX {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| tracing::warn!("Gimzzy-compatible FG: input pool full; skipping dispatch instead of overwriting retained input"));
+            return None;
+        }
+    } else if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -879,7 +914,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if pooled {
+        pool.push(made.clone());
+    } else {
+        *slot = Some(made.clone());
+    }
     Some(made)
 }
 
@@ -1116,6 +1155,26 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+}
+
+#[cfg(test)]
+mod streamline_camera_tests {
+    use super::{M4, View, mul};
+
+    #[test]
+    fn current_to_previous_reprojection_tracks_translation_and_inverse() {
+        let identity: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let previous = View { to_world: identity, from_world: identity, to_clip: identity, from_clip: identity, near: 0.1, far: 100.0, fov: 1.0, aspect: 1.0 };
+        let mut current = previous;
+        current.to_world[3][0] = 2.0;
+        current.from_world[3][0] = -2.0;
+        let to_previous = current.clip_to_clip_of(&previous);
+        let to_current = previous.clip_to_clip_of(&current);
+        assert_eq!(to_previous[3][0], 2.0);
+        assert_eq!(to_current[3][0], -2.0);
+        assert_eq!(mul(&to_previous, &to_current), identity);
+        assert_eq!(current.clip_to_clip_of(&current), identity);
     }
 }
 
@@ -1962,6 +2021,7 @@ mod give_up_tests {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
+    *held(&STREAMLINE_VIEW) = None;
     {
         let mut pending = held(&PENDING);
         pending.clear();
@@ -1969,6 +2029,8 @@ fn forget_inputs() {
     }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
+    // In-flight command lists and Streamline retain their own Arc references.
+    held(&FG_POOL).retain(|c| Arc::strong_count(c) != 1);
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2535,6 +2597,7 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+    camera: Option<(View, View)>,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
 }
@@ -2622,7 +2685,10 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let submitted = held(&SUBMITTED).take();
+    // Take history up front: every early return invalidates it.
+    let previous = held(&STREAMLINE_VIEW).take();
+    let inputs = submitted?;
     if !enabled {
         return None;
     }
@@ -2638,6 +2704,18 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let camera = if skodar_camera() {
+        let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+            NO_CAMERA.fetch_add(1, Relaxed);
+            return None;
+        };
+        static LOG_CAMERA: Once = Once::new();
+        LOG_CAMERA.call_once(|| tracing::info!("Streamline: valid title camera acquired for reprojection"));
+        *held(&STREAMLINE_VIEW) = Some(view);
+        Some((view, if inputs.reset { view } else { previous.unwrap_or(view) }))
+    } else {
+        None
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2647,20 +2725,64 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         projection,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: inputs.reset || (camera.is_some() && previous.is_none()),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
+        camera,
         keep: Box::new(inputs.copies.clone()),
     })
 }
 
 impl ForStreamline {
-    /// Leave camera motion to the title's vectors, as in Darner. Using the
-    /// title's clip-to-clip transforms here produced ghosting on object edges.
+    /// Experimental title-camera reprojection; LARP_SKODAR_CAMERA=0 restores
+    /// the original identity path for controlled A/B comparisons.
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let gimzzy = crate::slfg::gimzzy_mode();
+        let normalized_scale = |i: usize| {
+            // Gimzzy Skodar interprets zero as a normalized scale of one.
+            if gimzzy && self.vectors_scale[i] == 0.0 { 1.0 } else { scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32 }
+        };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        if let Some((view, before)) = self.camera {
+            let before = if self.reset || reset_history { view } else { before };
+            let [right, up, forward, position] = view.axes();
+            let skodar = crate::slfg::skodar_mode();
+            // Dilih 1.2.4.2 uses a normalized scale of 1 for a zero scale input.
+            let scale_camera = |i: usize| {
+                let size = self.vectors_size[i].max(1) as f32;
+                if skodar && self.vectors_scale[i] == 0.0 { 1.0 } else { normalized_scale(i) }
+            };
+            return abi::Constants {
+                base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+                camera_view_to_clip: single(&view.to_clip),
+                clip_to_camera_view: single(&view.from_clip),
+                clip_to_lens_clip: identity,
+                clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),
+                prev_clip_to_clip: single(&before.clip_to_clip_of(&view)),
+                jitter_offset: self.jitter,
+                mvec_scale: [0, 1].map(scale_camera),
+                camera_pinhole_offset: [0.0, 0.0],
+                camera_pos: position,
+                camera_up: up,
+                camera_right: right,
+                camera_fwd: forward,
+                camera_near: view.near,
+                camera_far: view.far,
+                camera_fov: view.fov,
+                camera_aspect_ratio: view.aspect,
+                motion_vectors_invalid_value: 0.0,
+                depth_inverted: abi::boolean(self.depth_inverted),
+                camera_motion_included: abi::boolean(skodar || slfg_flag(SLFG_CAMERA, 1) != 0),
+                motion_vectors_3d: abi::FALSE,
+                reset: abi::boolean(self.reset || reset_history),
+                orthographic_projection: abi::FALSE,
+                motion_vectors_dilated: abi::boolean(!skodar && slfg_flag(SLFG_DILATED, 0) != 0),
+                motion_vectors_jittered: abi::boolean(if skodar { self.vectors_jittered } else { slfg_flag(SLFG_JITTERED, u8::from(self.vectors_jittered)) != 0 }),
+                min_relative_linear_depth_object_separation: 40.0,
+            };
+        }
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: self.projection.to_clip,
@@ -2669,7 +2791,7 @@ impl ForStreamline {
             clip_to_prev_clip: identity,
             prev_clip_to_clip: identity,
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+            mvec_scale: [0, 1].map(normalized_scale),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: [0.0, 0.0, 0.0],
             camera_up: [0.0, 1.0, 0.0],
